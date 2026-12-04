@@ -1089,6 +1089,12 @@ def _speed_through_proxy(proxy_url, url, bytes_target=3_000_000, timeout=15):
     try:
         handler = urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
         op = urllib.request.build_opener(handler)
+        # v1.9.14 P0 修复：CF /__down 对同一 URL 的密集请求会返回 200 空 body，
+        # 表现是阶段B 连续测 20 个节点时 99% 速度为 0（历史实测每轮只有 1 个非零）。
+        # 每次请求带唯一随机参数，绕开 CF 的 URL 级缓存/去重。
+        if url and "/__down" in url:
+            sep = "&" if "?" in url else "?"
+            url = f"{url}{sep}_nt={time.time_ns()}-{threading.get_ident()}"
         req = urllib.request.Request(url, headers={"User-Agent": "sbprobe-speed"})
         t0 = time.time()
         deadline = t0 + max(float(timeout) * 3, 30)   # 总时长硬上限

@@ -56,7 +56,7 @@ except Exception:
 # 内核探测模块（sing-box Clash API，准确测所有协议延迟+真实下载速度）
 import singbox_probe as sb
 
-__version__ = "1.9.13"
+__version__ = "1.9.14"
 
 # v1.9.13 修复（2026-11-10，「定时测速永久停摆」实证）：
 #  P0 故障轮分支（_worker 结果处理段）只写了状态栏，没有执行任何轮次收尾；
@@ -810,23 +810,32 @@ def analyze(rows, delay_cap=2000.0, own_keys=None):
         else:
             group = "观察"
 
-        # ---- 综合评分：可用率35 + 中位延迟30 + 抖动15 + 最差延迟10 + 覆盖率5 + 速度5 ----
-        s_avail = avail * 0.35
+        # ---- 综合评分 v1.9.14 ----
+        # 可用率30 + 中位延迟20 + 抖动10 + 最差延迟5 + 覆盖率5 + 速度30
+        # 用户诉求：Top-N 不能只靠延迟排序，"延迟高但吞吐也高"的节点不该被埋没。
+        # 旧版速度仅占 5% 且因 P0（CF __down 空 body）长期为 0，形同虚设。
+        s_avail = avail * 0.30
         if med_d > 0:
-            s_delay = max(0.0, 100.0 - min(med_d, 1000.0) / 10.0) * 0.30
-            s_worst = max(0.0, 100.0 - min(worst_d, 2000.0) / 20.0) * 0.10
+            s_delay = max(0.0, 100.0 - min(med_d, 1000.0) / 10.0) * 0.20
+            s_worst = max(0.0, 100.0 - min(worst_d, 2000.0) / 20.0) * 0.05
         else:
             # ⚠️ 没测出延迟（失败节点）不能按 0ms 算成满分，否则「全失败」的节点
-            #    反而白拿 40 分延迟分，排名压过真正能用的好节点
+            #    反而白拿延迟分，排名压过真正能用的好节点
             s_delay = s_worst = 0.0
-        s_jit = max(0.0, 100.0 - min(jit, 200.0) / 2.0) * 0.15
+        s_jit = max(0.0, 100.0 - min(jit, 200.0) / 2.0) * 0.10
         s_cov = coverage * 0.05
-        base = s_avail + s_delay + s_jit + s_worst + s_cov     # 满分 95
+        base = s_avail + s_delay + s_jit + s_worst + s_cov     # 满分 70
         if sp:
-            s_speed = min(avg_s / 1024.0, 100.0) * 0.05
-            score = min(100.0, base / 0.95 + s_speed)
+            # ⚠️ 旧版公式 min(avg_s/1024, 100)*weight 有数量级错误：avg_s 是 KB/s，
+            # 除以 1024 得 MB/s（通常 0.2~2.5），再 *0.05 → 速度分几乎恒为 0。
+            # 这才是速度项形同虚设的真正原因（P0 数据为 0 只是叠加）。
+            # 修正：以 1MB/s(1024KB/s) 为满分基准，min(ratio,1.0)*30。
+            s_speed = min(avg_s / 1024.0, 1.0) * 30.0        # 1MB/s 拿满速度分
         else:
-            score = min(100.0, base / 0.95)                    # 未实测速度：归一化，不奖不罚
+            # 未实测速度：给中性 15 分（满分30的一半）。既不冤枉没测到的节点，
+            # 也不让它白拿满分压过实测高速节点 —— 只有真跑出速度才能拉开差距。
+            s_speed = 15.0
+        score = min(100.0, base + s_speed)
         score = round(score, 1)
 
         out.append({"key": key, "node": d["node"], "proto": d["proto"], "host": d["host"],
@@ -2629,6 +2638,8 @@ class App(tk.Tk):
             other_items = [it for it in items if not is_own(it)]
         else:
             own_items, other_items = [], items
+        # v1.9.14：阶段B 测速候选要用，自有节点 tag 集合（高延迟也要测速）
+        own_tags = {it["outbound"]["tag"] for it in own_items}
 
         try:
             sample_n = int(self.sample_n.get() or 0)
@@ -2711,17 +2722,40 @@ class App(tk.Tk):
                 if cancelled:
                     break
 
-            # 阶段B：只对「全局延迟最快」的 20 个单独实测下载速度
-            # （每批都测会退化成 34批×20个×15s，太慢）
+            # 阶段B：实测下载速度。v1.9.14 起不再只测「延迟最快 20 个」——
+            # 那会系统性排除「延迟偏高但吞吐高」的节点（如绕路的 HK 自建），
+            # 评分里的速度项对它们永远为 0，再高的权重也救不了。
+            # 新策略：延迟 top12 + 自有节点全部 + 其余按历史评分 top8 补齐，
+            # 总数控制在 30 以内（每批都测会退化成 34批×20个×15s，太慢）。
             if res and not cancelled:
-                tops = sorted([r for r in res if r["ok"]],
-                              key=lambda r: r["delay_ms"] or 10 ** 9)[:20]
+                ok_res = [r for r in res if r["ok"]]
+                by_delay = sorted(ok_res, key=lambda r: r["delay_ms"] or 10 ** 9)
+                _pick = by_delay[:12]
+                _picked_tags = {r["tag"] for r in _pick}
+                # 自有节点无论延迟高低都测（延迟高但速度高时能被评分正确识别）
+                for r in ok_res:
+                    if r["tag"] in own_tags and r["tag"] not in _picked_tags:
+                        _pick.append(r)
+                        _picked_tags.add(r["tag"])
+                # 其余按历史评分挑高分节点补齐，让稳定节点也有机会展示吞吐
+                if len(_pick) < 30:
+                    _hrows = load_history()
+                    _hscore = {}
+                    if _hrows:
+                        for _hr in analyze(_hrows, own_keys=own_keys):
+                            _hscore[(_hr.get("host"), _hr.get("port"))] = _hr.get("score", 0)
+                    _rest = [r for r in ok_res if r["tag"] not in _picked_tags]
+                    _rest.sort(key=lambda r: -_hscore.get((r.get("host"), r.get("port")), 0))
+                    for r in _rest[:30 - len(_pick)]:
+                        _pick.append(r)
+                        _picked_tags.add(r["tag"])
+                tops = _pick
                 tag2item = {it["outbound"]["tag"]: it for it in items}
                 top_items = [tag2item[r["tag"]] for r in tops
                              if r["tag"] in tag2item]
                 if top_items:
                     self.after(0, self.lbl_progress.set,
-                               f"正在对最快的 {len(top_items)} 个节点实测下载速度 …")
+                               f"正在对 {len(top_items)} 个候选节点实测下载速度 …")
                     part2, _c2 = sb.run_probe(
                         top_items, kernel=get_kernel(),
                         test_timeout_ms=int(timeout * 1000),
@@ -2787,9 +2821,15 @@ class App(tk.Tk):
                 self.after(0, self.status_msg, _note)
             records = []
             for r in res:
+                # v1.9.14 P1：订阅链接很多没有 #备注名，_remark_of 会回退成字符串
+                # "node" → 历史 node 列全是 "node"，无法按名字追溯、UI 表格也全是
+                # 同一名字。与下方 linkmap 兜底保持一致：空名/"node" 用 host:port。
+                _name = meta.get(r["tag"], r["tag"])
+                if (not _name) or str(_name).strip().lower() == "node":
+                    _name = f"{r['host']}:{r['port']}"
                 records.append({
                     "ts": ts, "round": str(rnd), "slot": slot,
-                    "node": meta.get(r["tag"], r["tag"]),
+                    "node": _name,
                     "proto": r["proto"], "host": r["host"], "port": r["port"],
                     "delay_ms": r["delay_ms"] if r["delay_ms"] else 0,
                     "speed_kbs": r["speed_kbs"],
