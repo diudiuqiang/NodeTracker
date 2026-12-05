@@ -56,7 +56,7 @@ except Exception:
 # 内核探测模块（sing-box Clash API，准确测所有协议延迟+真实下载速度）
 import singbox_probe as sb
 
-__version__ = "1.9.14"
+__version__ = "1.9.15"
 
 # v1.9.13 修复（2026-11-10，「定时测速永久停摆」实证）：
 #  P0 故障轮分支（_worker 结果处理段）只写了状态栏，没有执行任何轮次收尾；
@@ -666,7 +666,8 @@ def append_history(records):
     with open(HISTORY_FILE, "a", encoding="utf-8-sig", newline="") as f:
         w = csv.DictWriter(f, fieldnames=["ts", "round", "slot", "node",
                                           "proto", "host", "port",
-                                  "delay_ms", "speed_kbs", "ok"])
+                                          "delay_ms", "speed_kbs",
+                                          "speed_tested", "ok"])
         if new:
             w.writeheader()
         for r in records:
@@ -724,8 +725,9 @@ def analyze(rows, delay_cap=2000.0, own_keys=None):
     """
     按节点聚合历史 → 指标 + 评分 + 分组
 
-    评分口径（要「最快 + 最稳」，所以延迟与抖动占比高于速度）：
-      可用率 35% + 中位数延迟 30% + 抖动 15% + 最差延迟 10% + 覆盖率 5% + 速度 5%
+    评分口径 v1.9.15（可用率30 + 中位延迟20 + 抖动10 + 最差延迟5 + 覆盖率5 + 速度30）：
+      · 速度用「有效吞吐」= 全部测速样本均值（失败计 0），1MB/s 满分
+      · 未测速只给 5 分（低于任何实测出速度的节点，高于实测失败的 0 分）
     · 延迟用**中位数**而非平均值：单次偶发抖动不会把好节点拖下水
     · 可用率只算**最近 RECENT_N 次**：老掉的数据不代表现在
     · 最差延迟惩罚：偶尔抽风的节点要扣分
@@ -760,7 +762,9 @@ def analyze(rows, delay_cap=2000.0, own_keys=None):
                                "host": r.get("host", ""), "port": r.get("port", ""),
                                "rounds": set(), "delays": [], "speeds": [],
                                "recent": [],        # 最近 N 次的成败（可用率按这个算）
-                               "ok": 0, "n": 0, "slots": set()})
+                               "ok": 0, "n": 0, "slots": set(),
+                               "speed_n": 0,        # v1.9.15: 参与测速的样本数（含失败）
+                               "speed_ok": 0})      # v1.9.15: 其中测出非零速度的样本数
         d["n"] += 1
         if r.get("round"):
             d["rounds"].add(r["round"])
@@ -776,12 +780,26 @@ def analyze(rows, delay_cap=2000.0, own_keys=None):
                 d["delays"].append(min(dl, delay_cap))
         except Exception:
             pass
+        # ⚠️ v1.9.15 P0 修复：旧版只收 speed_kbs > 0 的样本，测速失败的 0 值被
+        # 静默丢弃 → 1/44 成功率的节点被算成 206KB/s 的「好节点」（实测 533 个节点
+        # 有此失真），进了订阅实际 98% 连不上。现在区分两种 0：
+        #   · speed_tested=是 → 真的测过，0 就是有效样本，必须计入
+        #   · 无该列的历史遗留行 → 只能按旧行为收 >0（它们本来就只记了成功样本）
         try:
             sp = float(r.get("speed_kbs") or 0)
-            if sp > 0:
-                d["speeds"].append(sp)
         except Exception:
-            pass
+            sp = None
+        if sp is not None:
+            _tested = str(r.get("speed_tested", "")).strip() in ("1", "true", "yes", "是")
+            if _tested:
+                d["speeds"].append(sp)          # 含 0：失败也是真实测量结果
+                d["speed_n"] += 1
+                if sp > 0:
+                    d["speed_ok"] += 1
+            elif sp > 0:
+                d["speeds"].append(sp)          # 遗留行：仅成功样本可得
+                d["speed_n"] += 1
+                d["speed_ok"] += 1
 
     total_rounds = len({r.get("round") for r in rows if r.get("round")}) or 1
     out = []
@@ -795,7 +813,12 @@ def analyze(rows, delay_cap=2000.0, own_keys=None):
         worst_d = max(dl) if dl else 0.0                       # 最差延迟，抽风要扣分
         jit = statistics.pstdev(dl) if len(dl) > 1 else 0.0
         sp = d["speeds"]
+        # v1.9.15：有效吞吐 = 全部测速样本的均值（失败计 0）。这才是「实际能用出
+        # 多少速度」，旧版对 >0 求均值会把 1/44 成功率美化成满速。
         avg_s = sum(sp) / len(sp) if sp else 0.0
+        # 测速成功率：参与测速的样本里有多少真的跑出了速度
+        _sn = d.get("speed_n") or 0
+        speed_rate = (d.get("speed_ok", 0) / _sn * 100.0) if _sn else 0.0
         appear = len(d["rounds"]) or 1
         coverage = appear / total_rounds * 100.0
 
@@ -828,13 +851,16 @@ def analyze(rows, delay_cap=2000.0, own_keys=None):
         if sp:
             # ⚠️ 旧版公式 min(avg_s/1024, 100)*weight 有数量级错误：avg_s 是 KB/s，
             # 除以 1024 得 MB/s（通常 0.2~2.5），再 *0.05 → 速度分几乎恒为 0。
-            # 这才是速度项形同虚设的真正原因（P0 数据为 0 只是叠加）。
-            # 修正：以 1MB/s(1024KB/s) 为满分基准，min(ratio,1.0)*30。
-            s_speed = min(avg_s / 1024.0, 1.0) * 30.0        # 1MB/s 拿满速度分
+            # v1.9.15：avg_s 已改为「有效吞吐」（含失败样本），1MB/s 满分。
+            s_speed = min(avg_s / 1024.0, 1.0) * 30.0
         else:
-            # 未实测速度：给中性 15 分（满分30的一半）。既不冤枉没测到的节点，
-            # 也不让它白拿满分压过实测高速节点 —— 只有真跑出速度才能拉开差距。
-            s_speed = 15.0
+            # ⚠️ v1.9.15 P1 修复：旧版未测速给 15 分（中性），而「测了但失败」给 0 分
+            # → 测速池里的节点（延迟 top12 + 自有节点全部 + 历史高分）恰恰最可能被
+            # 测速，一旦失败反而比「压根没测过」的节点低 15 分，与「延迟高但速度高
+            # 不该吃亏」的设计意图正好相反。
+            # 现在未测速只给 5 分：低于任何真实测出速度的节点，高于实测失败的 0 分，
+            # 鼓励「被测到且跑出速度」，不再让「没被测到」占便宜。
+            s_speed = 5.0
         score = min(100.0, base + s_speed)
         score = round(score, 1)
 
@@ -845,6 +871,8 @@ def analyze(rows, delay_cap=2000.0, own_keys=None):
                     "worst_delay_ms": round(worst_d, 1),
                     "jitter_ms": round(jit, 1),
                     "avg_speed_kbs": round(avg_s, 1),
+                    "speed_rate%": round(speed_rate, 1),
+                    "speed_n": d.get("speed_n", 0),
                     "slots": ",".join(sorted(d["slots"])) or "-",
                     "group": group, "score": score})
     out.sort(key=lambda x: -x["score"])
@@ -2722,6 +2750,8 @@ class App(tk.Tk):
                 if cancelled:
                     break
 
+            # v1.9.15 P0：记录本轮真正测过速的 tag（落盘时写 speed_tested 列）
+            _speed_tested_tags = set()
             # 阶段B：实测下载速度。v1.9.14 起不再只测「延迟最快 20 个」——
             # 那会系统性排除「延迟偏高但吞吐高」的节点（如绕路的 HK 自建），
             # 评分里的速度项对它们永远为 0，再高的权重也救不了。
@@ -2766,6 +2796,10 @@ class App(tk.Tk):
                         speed_timeout=int(timeout) + 10,
                         concurrency=min(10, int(self.conc.get() or 20)),
                         speed_top_n=len(top_items),
+                        # v1.9.15 P2：阶段B 只想要速度，延迟在阶段A 已测过。
+                        # 旧版会把这 30 个节点重测一遍延迟（纯浪费），且重测时
+                        # 抖掉的节点直接拿不到速度数据 → 高延迟自有节点白白丢分。
+                        skip_delay=True,
                         progress_cb=lambda d, t, ph="": self.after(
                             0, self._pb_tick, d, len(top_items), "speed"),
                         cancel_cb=lambda: self._cancel_event.is_set(),
@@ -2774,6 +2808,7 @@ class App(tk.Tk):
                     for r in res:
                         if r["tag"] in spd:
                             r["speed_kbs"] = spd[r["tag"]]
+                            _speed_tested_tags.add(r["tag"])
         except Exception as e:
             self.after(0, self.status_msg, f"⚠️ 内核错误：sing-box 运行异常：{e}")
             self.after(0, self._end_round_ui)
@@ -2833,6 +2868,9 @@ class App(tk.Tk):
                     "proto": r["proto"], "host": r["host"], "port": r["port"],
                     "delay_ms": r["delay_ms"] if r["delay_ms"] else 0,
                     "speed_kbs": r["speed_kbs"],
+                    # v1.9.15 P0：必须区分「测过但 0」与「没测过」，否则 analyze
+                    # 只能把 0 当缺失丢掉 → 统计失真。只有阶段B 真正测过速的节点才写 是。
+                    "speed_tested": "是" if r["tag"] in _speed_tested_tags else "否",
                     "ok": "是" if r["ok"] else "否",
                 })
             # 累积 节点 -> 原始链接 映射（导出订阅用，键与 analyze 的 key 保持一致）

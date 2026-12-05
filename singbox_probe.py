@@ -259,6 +259,28 @@ def _parse_vmess(b64, remark, used, link):
         ob["tls"] = {"enabled": True}
         if sni:
             ob["tls"]["server_name"] = sni
+        # ⚠️ v1.9.15 P0 修复：旧版完全不读 insecure / skip-cert-verify，导致走
+        # Cloudflare 橙云的自建 vmess（证书链非系统受信）在 NodeTracker 里必然
+        # 证书校验失败 → 测速判死、污染可用率统计。v2rayN 勾了「允许不安全」能用，
+        # 本工具却测不通。vmess JSON 字段名各家不一，全部兼容。
+        for _k in ("insecure", "allowInsecure", "allow_insecure",
+                   "skip-cert-verify", "skipCertVerify", "verify_cert"):
+            _v = d.get(_k)
+            if _v is None:
+                continue
+            _s = str(_v).strip().lower()
+            # verify_cert=false 等价于跳过校验；其余字段取真值
+            if _s in ("1", "true", "yes", "on") or (_k == "verify_cert"
+                                                    and _s in ("0", "false", "no")):
+                ob["tls"]["insecure"] = True
+                break
+        # uTLS 指纹（缺 chrome 指纹会被 Reality / 严校验服务端拒绝）
+        fp = d.get("fp") or d.get("fingerprint")
+        if fp:
+            ob["tls"]["utls"] = {"enabled": True, "fingerprint": str(fp).strip()}
+        alpn = d.get("alpn")
+        if alpn:
+            ob["tls"]["alpn"] = [a.strip() for a in str(alpn).split(",") if a.strip()]
     if not ob["server"] or not ob["server_port"]:
         return None
     return {"tag": tag, "outbound": ob, "link": link, "proto": "vmess"}
@@ -733,7 +755,14 @@ def _clash_proxy_to_item(p, used):
     tr = _clash_transport(p)
     if tr:
         ob["transport"] = tr
-    link = ob.get("type", "") + "://" + server
+    # ⚠️ v1.9.15 P1 修复：旧版 link = type://server（如 vmess://1.2.3.4），无 uuid /
+    # 端口 / 传输参数 / 备注。这种残废链接会写进 linkmap，一旦节点进最终组，导出的
+    # 订阅里就是一条条不可用的废链接（67 个源里一大半是 Clash YAML）。
+    # 改为用 outbound_to_link 还原完整链接；还原失败才退回带端口的最小形式。
+    link = outbound_to_link(ob)
+    if not link:
+        link = "{}://{}:{}#{}".format(ob.get("type", t), server, port,
+                                     urllib.parse.quote(tag))
     return {"tag": tag, "outbound": ob, "link": link, "proto": t}
 
 
@@ -1119,7 +1148,7 @@ def run_probe(items, kernel=DEFAULT_KERNEL, api_port=9090, secret="sbprobe",
               measure_speed=False, speed_port=None, concurrency=20, speed_top_n=20,
               speed_url="https://speed.cloudflare.com/__down?bytes=3000000",
               speed_bytes=3_000_000, speed_timeout=15,
-              progress_cb=None, cancel_cb=None, repeat=1):
+              progress_cb=None, cancel_cb=None, repeat=1, skip_delay=False):
     """
     启动 sing-box -> 并发测延迟 -> 对延迟最快的 top-N 实测下载速度 -> 关闭内核
     两阶段设计（v1.5）：
@@ -1129,6 +1158,9 @@ def run_probe(items, kernel=DEFAULT_KERNEL, api_port=9090, secret="sbprobe",
     返回: ([{"tag","link","proto","delay_ms":int|None,"speed_kbs":float,"ok":bool}], cancelled)
       progress_cb(done, total, phase): phase="delay"/"speed"，每完成一个节点回调
       cancel_cb(): 返回 True 时中止（取消的节点不出现在结果里，已测的保留）
+      skip_delay: v1.9.15 —— 阶段B 纯测速时置 True，跳过延迟重测。旧版无条件执行
+        _test_delay，只想要速度的调用方白白重测一遍延迟（30 节点×并发 10 纯浪费），
+        且重测时抖掉的节点直接拿不到速度数据。
     """
     if not items:
         return [], False
@@ -1240,6 +1272,9 @@ def run_probe(items, kernel=DEFAULT_KERNEL, api_port=9090, secret="sbprobe",
 
         # ---------- 阶段1：并发延迟测试 ----------
         def _test_delay(it):
+            # v1.9.15 skip_delay：阶段B 只想要速度，延迟在阶段A 已测过，不再重测
+            if skip_delay:
+                return it, None, True
             # 任务真正开跑前再查一次取消（此时可能还在队列里排队）
             if cancel_cb and cancel_cb():
                 return None  # 已取消：该节点不测、不出结果
