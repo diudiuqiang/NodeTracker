@@ -263,17 +263,22 @@ def _parse_vmess(b64, remark, used, link):
         # Cloudflare 橙云的自建 vmess（证书链非系统受信）在 NodeTracker 里必然
         # 证书校验失败 → 测速判死、污染可用率统计。v2rayN 勾了「允许不安全」能用，
         # 本工具却测不通。vmess JSON 字段名各家不一，全部兼容。
+        # ⚠️ v1.9.16 P0 修复：verify_cert 语义与其它字段**相反**（true = 要校验）。
+        # 旧版把它混进通用循环，`verify_cert=true/1` 会先命中真值分支并错误地置
+        # insecure=True —— 这是安全性降级（关掉了本该有的证书校验）。
+        # 现在正向字段走通用循环，verify_cert 单独按反向语义处理。
         for _k in ("insecure", "allowInsecure", "allow_insecure",
-                   "skip-cert-verify", "skipCertVerify", "verify_cert"):
+                   "skip-cert-verify", "skipCertVerify"):
             _v = d.get(_k)
             if _v is None:
                 continue
-            _s = str(_v).strip().lower()
-            # verify_cert=false 等价于跳过校验；其余字段取真值
-            if _s in ("1", "true", "yes", "on") or (_k == "verify_cert"
-                                                    and _s in ("0", "false", "no")):
+            if str(_v).strip().lower() in ("1", "true", "yes", "on"):
                 ob["tls"]["insecure"] = True
                 break
+        if "insecure" not in ob["tls"]:
+            _vc = d.get("verify_cert")
+            if _vc is not None and str(_vc).strip().lower() in ("0", "false", "no", "off"):
+                ob["tls"]["insecure"] = True      # verify_cert=false 等价于跳过校验
         # uTLS 指纹（缺 chrome 指纹会被 Reality / 严校验服务端拒绝）
         fp = d.get("fp") or d.get("fingerprint")
         if fp:

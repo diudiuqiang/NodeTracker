@@ -56,7 +56,7 @@ except Exception:
 # 内核探测模块（sing-box Clash API，准确测所有协议延迟+真实下载速度）
 import singbox_probe as sb
 
-__version__ = "1.9.15"
+__version__ = "1.9.16"
 
 # v1.9.13 修复（2026-11-10，「定时测速永久停摆」实证）：
 #  P0 故障轮分支（_worker 结果处理段）只写了状态栏，没有执行任何轮次收尾；
@@ -661,13 +661,61 @@ def load_history():
         return list(csv.DictReader(f))
 
 
+HISTORY_FIELDS = ["ts", "round", "slot", "node", "proto", "host", "port",
+                  "delay_ms", "speed_kbs", "speed_tested", "ok"]
+
+
+def _ensure_history_header():
+    """
+    ⚠️ v1.9.16 P0 修复：v1.9.15 给 fieldnames 加了 speed_tested（11 列），但只在
+    「文件不存在」时写表头 —— 已有的 10 列老表头文件不会被重写，于是新行整体右移
+    一格：ok 列读到的是 speed_tested，真实 ok 溢出到 None 键，speed_tested 读不到。
+    实测 319 行错位、255 行「可用」被读成「不可用」，且 P0 聚合修复完全失效。
+
+    现在每次追加前校验表头：缺列就整文件重写补齐（一次性迁移），杜绝再次错位。
+    """
+    if not os.path.exists(HISTORY_FILE):
+        return
+    try:
+        with open(HISTORY_FILE, "r", encoding="utf-8-sig", newline="") as f:
+            rd = csv.reader(f)
+            header = next(rd, None)
+    except Exception:
+        return
+    if header == HISTORY_FIELDS:
+        return
+    # 表头不符（含缺列 / 多列 / 顺序不同）→ 读全量、规整、重写
+    with open(HISTORY_FILE, "r", encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.DictReader(f))
+    fixed = []
+    for r in rows:
+        if None in r:
+            # 错位行：ok 位实际是 speed_tested，真实 ok 在溢出列
+            extra = r[None]
+            ok_val = extra[0] if isinstance(extra, list) and extra else ""
+            d = {k: r.get(k, "") for k in HISTORY_FIELDS
+                 if k not in ("speed_tested", "ok")}
+            d["speed_tested"] = r.get("ok", "")
+            d["ok"] = ok_val
+        else:
+            d = {k: r.get(k, "") for k in HISTORY_FIELDS}
+            if not d.get("speed_tested"):
+                d["speed_tested"] = ""      # 遗留行无该列
+        fixed.append(d)
+    tmp = HISTORY_FILE + ".hdr_tmp"
+    with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=HISTORY_FIELDS)
+        w.writeheader()
+        w.writerows(fixed)
+    os.replace(tmp, HISTORY_FILE)
+
+
 def append_history(records):
     new = not os.path.exists(HISTORY_FILE)
+    if not new:
+        _ensure_history_header()      # v1.9.16：老表头必须先迁移，否则会列错位
     with open(HISTORY_FILE, "a", encoding="utf-8-sig", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=["ts", "round", "slot", "node",
-                                          "proto", "host", "port",
-                                          "delay_ms", "speed_kbs",
-                                          "speed_tested", "ok"])
+        w = csv.DictWriter(f, fieldnames=HISTORY_FIELDS)
         if new:
             w.writeheader()
         for r in records:
@@ -725,9 +773,9 @@ def analyze(rows, delay_cap=2000.0, own_keys=None):
     """
     按节点聚合历史 → 指标 + 评分 + 分组
 
-    评分口径 v1.9.15（可用率30 + 中位延迟20 + 抖动10 + 最差延迟5 + 覆盖率5 + 速度30）：
+    评分口径 v1.9.16（可用率30 + 中位延迟20 + 抖动10 + 最差延迟5 + 覆盖率5 + 速度30）：
       · 速度用「有效吞吐」= 全部测速样本均值（失败计 0），1MB/s 满分
-      · 未测速只给 5 分（低于任何实测出速度的节点，高于实测失败的 0 分）
+      · 未测速给 10 分（低于多数实测值，高于实测失败的 0 分）
     · 延迟用**中位数**而非平均值：单次偶发抖动不会把好节点拖下水
     · 可用率只算**最近 RECENT_N 次**：老掉的数据不代表现在
     · 最差延迟惩罚：偶尔抽风的节点要扣分
@@ -858,9 +906,11 @@ def analyze(rows, delay_cap=2000.0, own_keys=None):
             # → 测速池里的节点（延迟 top12 + 自有节点全部 + 历史高分）恰恰最可能被
             # 测速，一旦失败反而比「压根没测过」的节点低 15 分，与「延迟高但速度高
             # 不该吃亏」的设计意图正好相反。
-            # 现在未测速只给 5 分：低于任何真实测出速度的节点，高于实测失败的 0 分，
-            # 鼓励「被测到且跑出速度」，不再让「没被测到」占便宜。
-            s_speed = 5.0
+            # v1.9.16 P1 修正：5 分压得太狠 —— avg_s 低于 170.7KB/s 时「实测」得分
+            # 反而低于「没测过」，1MB/s 的好节点只要 1/6 样本失败就不如压根没被测过
+            # 的节点。改为 10 分（对应 341KB/s）：仍低于多数实测值、高于实测失败的 0 分，
+            # 但不再让「测了但网络抖动」的节点吃亏。
+            s_speed = 10.0
         score = min(100.0, base + s_speed)
         score = round(score, 1)
 
