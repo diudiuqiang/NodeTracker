@@ -56,7 +56,28 @@ except Exception:
 # 内核探测模块（sing-box Clash API，准确测所有协议延迟+真实下载速度）
 import singbox_probe as sb
 
-__version__ = "1.9.16"
+__version__ = "1.9.17"
+
+# v1.9.17 修复（2026-12-06，「订阅不是最优 / 有失效节点」审计实证）：
+#  P0 质量门槛：旧版兜底补齐只要求 avail%>0，3~4 样本、25~33% 可用率的节点
+#     （13.212.85.181:443 / 13.124.216.73:8443 / 52.78.71.150:8443）凭「样本少
+#     → 中位延迟/抖动漂亮」挤进 Top-10，实测三条全部连不上（_probe_results.json
+#     ok=false）。新增 MIN_SAMPLES_FOR_PICK=5 / MIN_AVAIL_FOR_PICK=60 /
+#     REQUIRE_LAST_OK 三重门槛 + 逐级放宽链（保证订阅不空，放宽会在 UI 明示）。
+#  P0 端点去重：uptimerobot.com:443 在 10 条里占 2 条（同 host:port 不同 UUID
+#     走了两个 linkmap 键）→ DEDUP_BY_ENDPOINT，同端点只保留评分最高的一条。
+#  P1 vmess 双形态解析：导出侧把旧式 base64 转标准 URI 后，本工具自己
+#     parse_link_to_item 解析不了（实测 10 条里 3 条 vmess 返回 None）→ 新增
+#     _parse_vmess_std，键名严格对齐 v2rayN VmessFmt.ResolveStdVmess +
+#     BaseFmt.ResolveUriQuery（encryption=scy、security=TLS 类型）。
+#  P1 insecure 丢失：核对 v2rayN 源码确认 ResolveUriQuery **不读 allowInsecure**
+#     → 需要跳过证书校验的 vmess 转标准 URI 会静默丢掉 insecure，v2rayN 严格校验
+#     证书直接连不上（本工具测速带着 insecure 却是通的 → 「订阅里有失效节点」）。
+#     这类节点保留旧式 base64 且不追加 #fragment，备注写进 JSON 的 ps 字段。
+#  P2 测速覆盖：覆盖率仅 17.4%，订阅 10 条里 6 条速度为 0（速度 30 分权重对多数
+#     节点失效）。① 阶段B 候选强制纳入「上轮订阅实际下发的端点」；② 上限 30→40；
+#     ③ 未测速中性分由固定 10 分改为随样本量递减（≤2 样本 10 / ≤5 样本 7 / 更多 4），
+#     长期没被测到的节点不再按中性分算。
 
 # v1.9.13 修复（2026-11-10，「定时测速永久停摆」实证）：
 #  P0 故障轮分支（_worker 结果处理段）只写了状态栏，没有执行任何轮次收尾；
@@ -115,6 +136,27 @@ __version__ = "1.9.16"
 # 订阅兜底最少节点数：稳定组（核心∪新秀）不足时，用实测可用的高分节点补齐，
 # 避免订阅变成空的导致客户端更新订阅报错
 MIN_FALLBACK = 10
+# v1.9.17 P0：进入订阅的最低样本门槛。
+# 实测（2026-12-06 订阅审计）：13.212.85.181:443 / 13.124.216.73:8443 /
+# 52.78.71.150:8443 三个节点只有 3~4 个样本、可用率 25~33%，却凭「样本少 →
+# 中位延迟/抖动看起来很美」挤进 Top-10，实际探测全部连不上（_probe_results.json
+# 三条 ok=false）。根因是兜底补齐路径只要求 avail%>0，没有任何样本量门槛。
+MIN_SAMPLES_FOR_PICK = 5
+# v1.9.17 P0：进入订阅的最低可用率（按最近 RECENT_N 次算）。
+# 25~33% 可用率的节点 = 三次里挂两次，绝不该进「精选订阅」。
+MIN_AVAIL_FOR_PICK = 60.0
+# v1.9.17 P0：最近一次探测必须成功。
+# 上面三个污染节点最近 8 次是 [1,0,0,0] / [1,0,0] —— 第一次成功之后就再没通过，
+# 靠历史那一次成功的中位延迟拿高分。加这条硬门槛可直接把它们挡在订阅外。
+REQUIRE_LAST_OK = True
+# v1.9.17 P0：订阅内按 (host,port) 去重。
+# 实测 uptimerobot.com:443 在 10 条订阅里占了 2 条（同 host:port、不同 UUID 链接
+# 走了两个 linkmap 键），10 条实际只有 9 个唯一节点，白白浪费一个名额。
+DEDUP_BY_ENDPOINT = True
+# v1.9.17 P2：阶段B 测速候选上限（旧版硬编码 30）。
+# 提至 40：订阅实际下发的端点会被强制塞进候选（P2 修复），占掉名额后
+# 仍要留出余量给「延迟 top12 + 自有全部 + 历史高分补齐」。
+SPEED_PICK_MAX = 40
 # 自建节点精测次数（同一节点连测 N 次取中位数，抵消单次抖动）
 OWN_REPEAT = 3
 # 精选输出：订阅默认只给综合最优的前 N 个（用户真正会用的就那么几个）
@@ -870,6 +912,13 @@ def analyze(rows, delay_cap=2000.0, own_keys=None):
         appear = len(d["rounds"]) or 1
         coverage = appear / total_rounds * 100.0
 
+        # v1.9.17 P0：最近一次探测成败（订阅硬门槛用）。
+        # d["recent"] 是按 CSV 行顺序 append 的，末位即最新一次。
+        # 只有 1 个样本时 last_ok 与 avail 等价；样本多了才有区分度 ——
+        # [1,0,0,0] 这种「曇花一现」的节点 avail=25% 已被 MIN_AVAIL_FOR_PICK 挡住，
+        # last_ok 再补一刀：哪怕 avail 勉强过线，只要最近一次是失败就不进订阅。
+        _last_ok = bool(d["recent"][-1]) if d["recent"] else False
+
         # 分组：核心组 = 覆盖率高 + 可用率高 + 抖动小
         if coverage >= 60.0 and avail >= 80.0 and jit < 50.0:
             group = "核心(稳)"
@@ -910,7 +959,19 @@ def analyze(rows, delay_cap=2000.0, own_keys=None):
             # 反而低于「没测过」，1MB/s 的好节点只要 1/6 样本失败就不如压根没被测过
             # 的节点。改为 10 分（对应 341KB/s）：仍低于多数实测值、高于实测失败的 0 分，
             # 但不再让「测了但网络抖动」的节点吃亏。
-            s_speed = 10.0
+            #
+            # ⚠️ v1.9.17 P2：仅 10 分仍不够。审计实证订阅 10 条里 6 条速度为 0
+            # （测速覆盖率仅 17.4%），速度维度（30 分权重）对多数节点形同虚设 ——
+            # 未测速的 10 分让它们在「延迟/可用率」上占优就能稳进 Top-10。
+            # 现在未测速分随样本量递减：样本越多却一次都没被测到，说明它长期
+            # 不在测速候选里（延迟排不进 top12、历史评分也不够），是「数据不足」
+            # 而非「速度未知」，不该按中性分算。1~2 样本的新节点仍给 10 分。
+            if n <= 2:
+                s_speed = 10.0
+            elif n <= 5:
+                s_speed = 7.0
+            else:
+                s_speed = 4.0
         score = min(100.0, base + s_speed)
         score = round(score, 1)
 
@@ -923,6 +984,7 @@ def analyze(rows, delay_cap=2000.0, own_keys=None):
                     "avg_speed_kbs": round(avg_s, 1),
                     "speed_rate%": round(speed_rate, 1),
                     "speed_n": d.get("speed_n", 0),
+                    "last_ok": _last_ok,               # v1.9.17 P0：最近一次是否成功
                     "slots": ",".join(sorted(d["slots"])) or "-",
                     "group": group, "score": score})
     out.sort(key=lambda x: -x["score"])
@@ -1303,6 +1365,10 @@ class App(tk.Tk):
         self._server_thread = None
         self._served_b64 = ""        # 订阅服务当前提供的内容
         self._served_links = []
+        # v1.9.17 P2：上一轮订阅实际下发的端点（阶段B 测速候选要用）
+        self._served_eps = []
+        # v1.9.17 P0：门槛放宽记录（UI 提示用）
+        self._gate_relaxed = ""
         # 测速参数（控件在 ② 号页，变量先建好避免跨页引用出错）
         self.conc = tk.StringVar(value="20")
         self.timeout = tk.StringVar(value="5")
@@ -2038,8 +2104,17 @@ class App(tk.Tk):
         订阅就会变成空的 → 客户端（v2rayN）更新订阅直接报错。
         所以稳定组不足时，用「实测成功过、按评分排序」的节点补齐到 MIN_FALLBACK 个，
         保证订阅永远有内容可用。
+
+        v1.9.17 P0（订阅审计实证）：
+          · 质量门槛：样本数 ≥ MIN_SAMPLES_FOR_PICK、可用率 ≥ MIN_AVAIL_FOR_PICK、
+            最近一次必须成功。旧版兜底只要求 avail%>0，导致 3~4 样本、25% 可用率
+            的「曇花一现」节点凭漂亮的中位延迟挤进 Top-10，实测全部连不上。
+          · 端点去重：同 host:port 只出一条（旧版 uptimerobot.com:443 占了两条）。
+          · 门槛放宽链：严格门槛凑不满时逐级放宽（样本→可用率→last_ok），绝不让
+            订阅变空，但放宽会记在 self._gate_relaxed 里供 UI 提示。
         """
         self._fallback_n = 0
+        self._gate_relaxed = ""
         rows = load_history()
         if not rows:
             return []
@@ -2048,19 +2123,45 @@ class App(tk.Tk):
                                     and self.own_keys.get() or "").split(",")
                 if k.strip()]
         agg = analyze(rows, own_keys=_own)
-        final = [r for r in agg
-                 if r["group"].startswith("核心") or r["group"].startswith("新秀")]
-        # ---- 兜底补齐 ----
-        if len(final) < MIN_FALLBACK:
-            have = {r.get("key") for r in final}
-            cand = [r for r in agg
-                    if r.get("key") not in have
-                    and r["avail%"] > 0          # 至少成功过一次
-                    and r["avg_delay_ms"] > 0]   # 有真实延迟数据
-            cand.sort(key=lambda r: (-r["score"], r["avg_delay_ms"]))
-            need = MIN_FALLBACK - len(final)
-            final += cand[:need]
-            self._fallback_n = len(cand[:need])
+
+        # ---- v1.9.17 P0：质量门槛 ----
+        def _passes(r, min_n, min_avail, need_last_ok):
+            if int(r.get("samples") or 0) < min_n:
+                return False
+            if float(r.get("avail%") or 0) < min_avail:
+                return False
+            if need_last_ok and not r.get("last_ok", False):
+                return False
+            return True
+
+        # 门槛放宽链：从严到宽，逐级尝试直到凑够 MIN_FALLBACK。
+        # 最后一级（0/0/False）= 旧版行为，只保证订阅不空。
+        _gates = [
+            (MIN_SAMPLES_FOR_PICK, MIN_AVAIL_FOR_PICK, REQUIRE_LAST_OK, ""),
+            (MIN_SAMPLES_FOR_PICK, MIN_AVAIL_FOR_PICK, False, "忽略最近一次成败"),
+            (3, 40.0, False, "样本≥3、可用率≥40%"),
+            (0, 0.0, False, "仅要求成功过（等同旧版）"),
+        ]
+        final = []
+        for _min_n, _min_av, _need_last, _desc in _gates:
+            final = [r for r in agg
+                     if (r["group"].startswith("核心") or r["group"].startswith("新秀"))
+                     and _passes(r, _min_n, _min_av, _need_last)]
+            # 兜底补齐：稳定组不足时，从「观察/淘汰」里按评分补
+            if len(final) < MIN_FALLBACK:
+                have = {r.get("key") for r in final}
+                cand = [r for r in agg
+                        if r.get("key") not in have
+                        and r["avg_delay_ms"] > 0          # 有真实延迟数据
+                        and _passes(r, _min_n, _min_av, _need_last)]
+                cand.sort(key=lambda r: (-r["score"], r["avg_delay_ms"]))
+                need = MIN_FALLBACK - len(final)
+                final += cand[:need]
+                self._fallback_n = len(cand[:need])
+            if len(final) >= MIN_FALLBACK or _desc == _gates[-1][3]:
+                if _desc:
+                    self._gate_relaxed = _desc
+                break
         try:
             min_sp = float(self.min_speed.get() or 0)
         except Exception:
@@ -2076,6 +2177,10 @@ class App(tk.Tk):
         # ⚠️ 旧版先 final[:top] 截断、再解析链接：前 top 名里没链接的节点被静默
         # 丢弃、后面候选又不回填 → 订阅经常凑不满 top_n（实测 10 个丢 3 个只剩 7）。
         out = []
+        # v1.9.17 P0：已选端点集合，同 host:port 只出一条（保留先到的 = 评分更高的）
+        _seen_ep = set()
+        # v1.9.17 P2：记录本轮实际下发的端点，下一轮阶段B 强制给它们测速
+        _served_eps = []
         _excl_vmess = bool(getattr(self, "exclude_vmess", None)
                            and self.exclude_vmess.get())
         for r in final:
@@ -2086,9 +2191,17 @@ class App(tk.Tk):
             # 默认从订阅排除；用户可在②号页关闭开关恢复。
             if _excl_vmess and link.lower().startswith("vmess://"):
                 continue
+            if DEDUP_BY_ENDPOINT:
+                _ep = (str(r.get("host") or "").strip().lower(),
+                       str(r.get("port") or "").strip())
+                if _ep[0] and _ep in _seen_ep:
+                    continue
+                _seen_ep.add(_ep)
+            _served_eps.append({"host": r.get("host"), "port": r.get("port")})
             out.append(self._tag_speed(link, r))
             if top > 0 and len(out) >= top:
                 break
+        self._served_eps = _served_eps
         return out
 
     @staticmethod
@@ -2162,6 +2275,37 @@ class App(tk.Tk):
             aid = 0
         if aid > 0:
             q.append(("aid", str(aid)))
+        # ⚠️ v1.9.17 P1：标准 URI 形态**无法携带 insecure**。
+        # 核对 v2rayN 源码（BaseFmt.ResolveUriQuery，2026-12-06）：它只读
+        # security/sni/alpn/fp/type/host/path/headerType/seed/serviceName 等，
+        # **完全没有 allowInsecure 分支**。而旧式 base64 形态走 ResolveVmess，
+        # 那里有 `item.AllowInsecure = vmessQRCode.insecure == "1"`。
+        # 结论：需要跳过证书校验的 vmess（Cloudflare 橙云自建、证书链非系统受信）
+        # 一旦被转成标准 URI，v2rayN 就会严格校验证书 → 节点直接连不上，
+        # 而本工具测速时却带着 insecure 测通了 → 「订阅里有节点失效」但统计显示可用。
+        # 这类节点必须保留旧式 base64 形态，且备注写进 JSON 的 ps 字段、
+        # 【不追加 #fragment】（带 fragment 的旧式链接会被 v2rayN 整串送 base64
+        # 解码而报 Format_BadBase64Char）。
+        _need_insecure = False
+        for _k in ("insecure", "allowInsecure", "allow_insecure",
+                   "skip-cert-verify", "skipCertVerify"):
+            _v = j.get(_k)
+            if _v is not None and str(_v).strip().lower() in ("1", "true", "yes", "on"):
+                _need_insecure = True
+                break
+        if not _need_insecure:
+            _vc = j.get("verify_cert")
+            if _vc is not None and str(_vc).strip().lower() in ("0", "false", "no", "off"):
+                _need_insecure = True
+        if _need_insecure:
+            j["insecure"] = "1"
+            j.pop("allowInsecure", None)
+            j.pop("allow_insecure", None)
+            j.pop("skip-cert-verify", None)
+            j.pop("skipCertVerify", None)
+            j.pop("verify_cert", None)
+            return "vmess://" + base64.b64encode(
+                json.dumps(j, ensure_ascii=False).encode("utf-8")).decode("ascii")
         qs = "&".join(f"{k}={urllib.parse.quote(v, safe='')}" for k, v in q)
         return f"vmess://{uid}@{host}:{port}?{qs}"
 
@@ -2216,6 +2360,24 @@ class App(tk.Tk):
         new_name = (name + " " + tag).strip()
         # v1.9：旧式 vmess 必须先转新式明文 URI，否则带备注进 v2rayN 必被丢弃
         base = App._vmess_to_std_uri(base)
+        # ⚠️ v1.9.17 P1：需要 insecure 的 vmess 会被 _vmess_to_std_uri 保留成
+        # 「无 fragment 的纯 base64」（标准 URI 带不了 allowInsecure）。这种链接
+        # 绝不能再追加 "#备注" —— v2rayN 的 ResolveVmess 会把 '#' 之后的内容
+        # 一起丢给 Base64Decode → Format_BadBase64Char → 节点丢弃。
+        # 备注必须写进 JSON 的 ps 字段。
+        if (base.lower().startswith("vmess://")
+                and "@" not in base[8:].split("#", 1)[0].split("?", 1)[0]):
+            _core = base[8:].split("#", 1)[0].split("?", 1)[0]
+            _raw = sb._b64decode(_core)
+            if _raw:
+                try:
+                    _j = json.loads(_raw.decode("utf-8", "replace"))
+                except Exception:
+                    _j = None
+                if isinstance(_j, dict):
+                    _j["ps"] = new_name
+                    return "vmess://" + base64.b64encode(
+                        json.dumps(_j, ensure_ascii=False).encode("utf-8")).decode("ascii")
         return base + "#" + urllib.parse.quote(new_name, safe="")
 
     def _update_served(self):
@@ -2232,6 +2394,10 @@ class App(tk.Tk):
             n = len(self._served_links)
             fb = getattr(self, "_fallback_n", 0)
             extra = f"（含 {fb} 个兜底节点）" if fb else ""
+            # v1.9.17 P0：门槛被放宽时必须让用户看见，否则订阅质量下滑是静默的
+            relaxed = getattr(self, "_gate_relaxed", "")
+            if relaxed:
+                extra += f" ⚠️ 质量门槛已放宽：{relaxed}"
             self.lbl_srv.set(f"● 订阅服务运行中  http://<本机IP>:{port}/sub"
                              f"   （当前最终组 {n} 个节点{extra}，测速后自动更新）")
         else:
@@ -2817,8 +2983,28 @@ class App(tk.Tk):
                     if r["tag"] in own_tags and r["tag"] not in _picked_tags:
                         _pick.append(r)
                         _picked_tags.add(r["tag"])
+                # ⚠️ v1.9.17 P2：订阅实际会输出的端点必须优先测速。
+                # 审计实证：订阅 10 条里 6 条速度为 0 —— 因为阶段B 只按「延迟 top12
+                # + 自有 + 历史评分 top8」挑，而最终组是按【过门槛后的评分】挑的，
+                # 两个集合不重合 → 订阅里的节点大量「从未测过速」，速度分只能拿
+                # 未测速的 10 分中性分，等于评分里的速度维度（30 分权重）对它们失效。
+                # 现在把「上一轮订阅实际下发的 host:port」直接塞进测速候选，
+                # 让订阅里的每个节点都有真实吞吐数据。
+                try:
+                    _served_eps = {
+                        (str(lk.get("host") or ""), str(lk.get("port") or ""))
+                        for lk in (getattr(self, "_served_eps", None) or [])
+                    }
+                except Exception:
+                    _served_eps = set()
+                if _served_eps:
+                    for r in ok_res:
+                        _ep = (str(r.get("host") or ""), str(r.get("port") or ""))
+                        if _ep in _served_eps and r["tag"] not in _picked_tags:
+                            _pick.append(r)
+                            _picked_tags.add(r["tag"])
                 # 其余按历史评分挑高分节点补齐，让稳定节点也有机会展示吞吐
-                if len(_pick) < 30:
+                if len(_pick) < SPEED_PICK_MAX:
                     _hrows = load_history()
                     _hscore = {}
                     if _hrows:
@@ -2826,7 +3012,7 @@ class App(tk.Tk):
                             _hscore[(_hr.get("host"), _hr.get("port"))] = _hr.get("score", 0)
                     _rest = [r for r in ok_res if r["tag"] not in _picked_tags]
                     _rest.sort(key=lambda r: -_hscore.get((r.get("host"), r.get("port")), 0))
-                    for r in _rest[:30 - len(_pick)]:
+                    for r in _rest[:SPEED_PICK_MAX - len(_pick)]:
                         _pick.append(r)
                         _picked_tags.add(r["tag"])
                 tops = _pick

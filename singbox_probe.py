@@ -43,6 +43,10 @@ DEFAULT_TEST_TIMEOUT_MS = 5000
 PROTO_PREFIXES = ("vmess://", "vless://", "trojan://", "ss://", "ssr://",
                  "hysteria2://", "hy2://", "tuic://", "anytls://")
 
+# v1.9.17：这些进程拉起的 sing-box 内核一律不碰（命令行常为空串，会被当僵尸）
+_FOREIGN_KERNEL_PARENTS = {"v2rayn.exe", "v2rayn-core.exe", "clash.exe",
+                           "mihomo.exe", "clash-verge.exe", "sing-box.exe"}
+
 # TUIC 合法拥塞控制算法（sing-box 1.14 只认这三个）
 # ⚠️ 订阅/手填链接里出现 none 等非法值会让内核配置加载 FATAL → 整轮节点全灭
 #    （2026-11-04 v1.9.10 事故根因）。解析与建配置时统一回退 bbr。
@@ -100,6 +104,14 @@ def parse_link_to_item(link):
     used = set()
 
     if proto == "vmess":
+        # ⚠️ v1.9.17 P1：vmess 有两种形态，_parse_vmess 只认旧式 base64 JSON。
+        # 本工具导出订阅时会把旧式转成标准 URI（vmess://uuid@host:port?...），
+        # 于是「自己导出的订阅自己解析不出来」——实测 10 条订阅里 3 条 vmess
+        # parse_link_to_item 返回 None。这会让：① 导出后再导入/回测全部丢节点；
+        # ② linkmap 里存了标准 URI 的 vmess 时测速阶段直接少节点。
+        # 这里按 v2rayN 的 Resolve() 判据分流：含 '@' 走标准 URI，否则走 base64。
+        if "@" in rest.split("?", 1)[0]:
+            return _parse_vmess_std(rest, remark, used, link)
         return _parse_vmess(rest, remark, used, link)
 
     # 其余均为 URI 格式：scheme://userinfo@host:port?query
@@ -230,6 +242,85 @@ def _transport(net, query):
         return t
     # tcp / kcp / quic 等：返回 None（默认 tcp 无需 transport）
     return None
+
+
+def _parse_vmess_std(rest, remark, used, link):
+    """
+    v1.9.17 P1：解析标准 URI 形态的 vmess（vmess://uuid@host:port?query）。
+
+    键名严格对齐 v2rayN 源码（ServiceLib/Handler/Fmt/VmessFmt.cs → ResolveStdVmess
+    + BaseFmt.ResolveUriQuery，2026-12-06 核对）：
+      · encryption = VMess 加密方式（scy），不是 TLS！security 才是 TLS 类型
+        （XTLS/Xray-core#716 4.2.2）
+      · security / sni / alpn / fp / type / host / path / headerType / seed /
+        serviceName / authority / mode 走 ResolveUriQuery
+      · ⚠️ ResolveUriQuery **不读 allowInsecure** —— 标准 URI 形态无法携带
+        「允许不安全」。所以导出侧对需要 insecure 的 vmess 不能转标准 URI
+        （见 node_stability_tracker._vmess_to_std_uri）。这里解析时仍然兼容
+        allowInsecure 参数（部分客户端/面板会写），不影响本工具导出。
+    """
+    query = {}
+    if "?" in rest:
+        rest, q = rest.split("?", 1)
+        query = {k: v[0] for k, v in urllib.parse.parse_qs(q).items()}
+    if "@" not in rest:
+        return None
+    userinfo, hostport = rest.split("@", 1)
+    # 兼容 IPv6 [::]:port
+    if "]:" in hostport:
+        host, port = hostport.rsplit(":", 1)
+        host = host.strip("[]")
+    elif ":" in hostport:
+        host, port = hostport.rsplit(":", 1)
+    else:
+        return None
+    try:
+        port = int(port)
+    except Exception:
+        return None
+    uid = urllib.parse.unquote(userinfo).strip()
+    if not (uid and host and port):
+        return None
+
+    tag = _clean_tag(remark, used)
+    ob = {
+        "type": "vmess",
+        "tag": tag,
+        "server": host,
+        "server_port": port,
+        "uuid": uid,
+        "alter_id": int(query.get("aid") or 0),
+        # encryption 才是 scy；v2rayN 对非法值回退默认 auto
+        "security": (query.get("encryption") or "").strip() or "auto",
+    }
+    # type = 传输层；v2rayN 用 "tcp" 表示 raw（Global.RawNetworkAlias）
+    net = (query.get("type") or "tcp").strip().lower()
+    if net == "tcp":
+        net = "tcp"
+    t = _transport(net, query)
+    if t:
+        ob["transport"] = t
+
+    # security 才是 TLS 类型（tls / reality / none）
+    sec = (query.get("security") or "").strip().lower()
+    if sec in ("tls", "reality"):
+        ob["tls"] = {"enabled": True}
+        sni = (query.get("sni") or "").strip()
+        if sni:
+            ob["tls"]["server_name"] = sni
+        # 标准 URI 官方不读 allowInsecure，但兼容其它客户端写的该参数
+        for _k in ("allowInsecure", "insecure", "skip-cert-verify"):
+            _v = query.get(_k)
+            if _v is not None and str(_v).strip().lower() in ("1", "true", "yes", "on"):
+                ob["tls"]["insecure"] = True
+                break
+        fp = (query.get("fp") or "").strip()
+        if fp:
+            ob["tls"]["utls"] = {"enabled": True, "fingerprint": fp}
+        alpn = (query.get("alpn") or "").strip()
+        if alpn:
+            ob["tls"]["alpn"] = [a.strip() for a in alpn.split(",") if a.strip()]
+    return {"tag": tag, "outbound": ob, "link": link, "proto": "vmess"}
 
 
 def _parse_vmess(b64, remark, used, link):
@@ -1065,31 +1156,89 @@ def _kernel_cmdlines():
     return res
 
 
+def _kernel_parents():
+    """
+    v1.9.17：返回 {sing-box pid: 父进程名}，用来把 v2rayN 的内核从「空命令行」里摘出来。
+
+    背景（实测 2026-12-06）：v2rayN 启动的 sing-box.exe 在 Get-CimInstance 下
+    CommandLine **就是空串**（不是过渡态，是常态），而 kill_stale_kernels 的判据
+    (2) 正是「命令行空串 = 我们的僵尸」→ 每次 NodeTracker 启动/开轮都会把用户
+    正在用的 v2rayN 内核杀掉，代理当场断线。注释里「v2rayN 内核命令行正常」的
+    安全边界假设不成立。
+    判据改为：空命令行时看父进程 —— 父进程是 v2rayN 就绝不碰。
+    """
+    if sys.platform != "win32":
+        return {}
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-CimInstance Win32_Process | "
+             "Select-Object ProcessId,ParentProcessId,Name | "
+             "ConvertTo-Csv -NoTypeInformation"],
+            capture_output=True, text=True, timeout=20,
+            creationflags=0x08000000)
+        txt = out.stdout or ""
+    except Exception:
+        return {}
+    name_of, parent_of = {}, {}
+    try:
+        for row in csv.reader(io.StringIO(txt)):
+            if len(row) >= 3 and row[0].strip().isdigit():
+                pid = int(row[0].strip())
+                ppid = row[1].strip()
+                name_of[pid] = row[2].strip()
+                parent_of[pid] = int(ppid) if ppid.isdigit() else 0
+    except Exception:
+        return {}
+    return {pid: name_of.get(parent_of.get(pid, 0), "")
+            for pid, nm in name_of.items() if nm.lower() == "sing-box.exe"}
+
+
 def kill_stale_kernels():
     """
     清理上次异常退出（被强杀/崩溃）残留的 sing-box 内核。
 
-    ⚠️ 关键：只杀自己的内核，绝不碰 v2rayN 的。两种识别方式并用：
+    ⚠️ 关键：只杀自己的内核，绝不碰 v2rayN 的。识别方式：
       1) 命令行含 sbprobe_ —— 我们自己的临时配置目录（常规僵尸）
-      2) 命令行查出来是空串 —— Windows 上进程退出过渡态/僵尸，Get-CimInstance
-         返回空命令行，纯靠(1)会漏杀；这类正是「卡住下一轮端口 → 整轮全 0」的元凶。
-    判定安全边界：v2rayN 的内核命令行正常且不含 sbprobe_，不在其列，不会被误杀。
+      2) 命令行查出来是空串 **且父进程不是 v2rayN** —— Windows 上进程退出过渡态
+         /僵尸，Get-CimInstance 返回空命令行，纯靠(1)会漏杀；这类正是「卡住下一轮
+         端口 → 整轮全 0」的元凶。
+    ⚠️ v1.9.17：实测 v2rayN 的内核命令行本身就是空串，旧版会把它当僵尸杀掉 →
+      用户代理当场断线。现在空串必须再看父进程；父进程查询失败时【保守不杀】
+      （漏杀僵尸只影响本轮测速，误杀 v2rayN 内核会让用户直接断网）。
     """
     cmds = _kernel_cmdlines()
     if not cmds:
         return 0
+    # v1.9.17：只有「含 sbprobe_」是无条件自己的；空命令行必须再过父进程这一关
+    _has_empty = any(not (c or "").strip() for c in cmds.values())
+    parents = {}
+    if _has_empty:
+        try:
+            parents = _kernel_parents()
+        except Exception:
+            parents = {}
+        if not parents:
+            # 父进程查不到 → 无法区分僵尸与 v2rayN 内核 → 保守不杀任何空命令行进程
+            cmds = {pid: c for pid, c in cmds.items() if "sbprobe_" in (c or "")}
     killed = 0
     for pid, cmd in cmds.items():
         c = (cmd or "").strip()
-        # 我们的内核：命令行含 sbprobe_，或命令行已查不到（空串 / 过渡态僵尸）
-        if ("sbprobe_" in c) or (c == ""):
-            try:
-                subprocess.run(["taskkill", "/PID", str(pid), "/F"],
-                               capture_output=True, timeout=8,
-                               creationflags=0x08000000)
-                killed += 1
-            except Exception:
-                pass
+        if "sbprobe_" in c:
+            pass                                   # 明确是我们自己的临时内核
+        elif c == "":
+            # v1.9.17：v2rayN 的内核命令行就是空串，父进程是 v2rayN 时绝不碰
+            if (parents.get(pid) or "").lower() in _FOREIGN_KERNEL_PARENTS:
+                continue
+        else:
+            continue                               # 有正常命令行且不含 sbprobe_ → 别人的
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/F"],
+                           capture_output=True, timeout=8,
+                           creationflags=0x08000000)
+            killed += 1
+        except Exception:
+            pass
     return killed
 
 
