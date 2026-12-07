@@ -1267,21 +1267,34 @@ def _wait_api(base, secret, timeout=12):
     return False
 
 
-def _speed_through_proxy(proxy_url, url, bytes_target=3_000_000, timeout=15):
-    """通过本地代理下载测速，返回 KB/s（带总时长保险，防慢速节点无限拖延）"""
+def _speed_through_proxy(proxy_url, url, bytes_target=5_000_000, timeout=15):
+    """通过本地代理下载测速，返回 KB/s
+
+    v1.9.18 P2 修复（1+2 方案）：
+      1) 计时从「首字节到达」开始，剔除 TLS 握手 + 代理建链 + CF TTFB。
+         实测 TTFB 1.8~2.6s（节点延迟仅 631ms），旧算法把它算进分母 → 速度
+         系统性低估 23~39%。
+      2) 目标量 2MB → 5MB，避开 TCP 慢启动主导区（实测 1MB→142 / 2MB→305 /
+         5MB→736 KB/s，短流严重低估稳态带宽）。
+      总时长仍有硬上限，防慢速节点无限拖延。
+    """
     try:
         handler = urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
         op = urllib.request.build_opener(handler)
-        # v1.9.14 P0 修复：CF /__down 对同一 URL 的密集请求会返回 200 空 body，
-        # 表现是阶段B 连续测 20 个节点时 99% 速度为 0（历史实测每轮只有 1 个非零）。
-        # 每次请求带唯一随机参数，绕开 CF 的 URL 级缓存/去重。
         if url and "/__down" in url:
+            # v1.9.18：URL 的 bytes 参数必须与真实读取目标一致。
+            # 旧版 URL 写 3000000、实际只读 2000000 就提前断开，口径不明。
+            url = re.sub(r"([?&]bytes=)\d+", rf"\g<1>{int(bytes_target)}", url)
+            # v1.9.14 P0 修复：CF /__down 对同一 URL 的密集请求会返回 200 空 body，
+            # 每次请求带唯一随机参数，绕开 CF 的 URL 级缓存/去重。
             sep = "&" if "?" in url else "?"
             url = f"{url}{sep}_nt={time.time_ns()}-{threading.get_ident()}"
         req = urllib.request.Request(url, headers={"User-Agent": "sbprobe-speed"})
         t0 = time.time()
         deadline = t0 + max(float(timeout) * 3, 30)   # 总时长硬上限
         got = 0
+        t_first = None
+        first_len = 0
         with op.open(req, timeout=timeout) as resp:
             while got < bytes_target:
                 if time.time() > deadline:
@@ -1289,9 +1302,18 @@ def _speed_through_proxy(proxy_url, url, bytes_target=3_000_000, timeout=15):
                 chunk = resp.read(65536)
                 if not chunk:
                     break
+                if t_first is None:
+                    t_first = time.time()   # 首字节到达：计时起点
+                    first_len = len(chunk)
                 got += len(chunk)
-        dt = time.time() - t0
-        return (got / 1024.0) / dt if dt > 0 else 0.0
+        t_end = time.time()
+        transferred = got - first_len
+        dt = (t_end - t_first) if t_first is not None else 0.0
+        if dt <= 0.05 or transferred <= 0:
+            # 只收到首块 / 极慢节点：回退总时长口径，避免除零或虚高
+            dt = t_end - t0
+            transferred = got
+        return (transferred / 1024.0) / dt if dt > 0 else 0.0
     except Exception:
         return 0.0
 
@@ -1300,8 +1322,8 @@ def run_probe(items, kernel=DEFAULT_KERNEL, api_port=9090, secret="sbprobe",
               test_url=DEFAULT_TEST_URL, test_timeout_ms=DEFAULT_TEST_TIMEOUT_MS,
               per_node_timeout=8, startup_timeout=15,
               measure_speed=False, speed_port=None, concurrency=20, speed_top_n=20,
-              speed_url="https://speed.cloudflare.com/__down?bytes=3000000",
-              speed_bytes=3_000_000, speed_timeout=15,
+              speed_url="https://speed.cloudflare.com/__down?bytes=5000000",
+              speed_bytes=5_000_000, speed_timeout=15,
               progress_cb=None, cancel_cb=None, repeat=1, skip_delay=False):
     """
     启动 sing-box -> 并发测延迟 -> 对延迟最快的 top-N 实测下载速度 -> 关闭内核

@@ -56,7 +56,7 @@ except Exception:
 # 内核探测模块（sing-box Clash API，准确测所有协议延迟+真实下载速度）
 import singbox_probe as sb
 
-__version__ = "1.9.17"
+__version__ = "1.9.18"
 
 # v1.9.17 修复（2026-12-06，「订阅不是最优 / 有失效节点」审计实证）：
 #  P0 质量门槛：旧版兜底补齐只要求 avail%>0，3~4 样本、25~33% 可用率的节点
@@ -704,7 +704,9 @@ def load_history():
 
 
 HISTORY_FIELDS = ["ts", "round", "slot", "node", "proto", "host", "port",
-                  "delay_ms", "speed_kbs", "speed_tested", "ok"]
+                  "delay_ms", "speed_kbs", "speed_tested", "speed_v", "ok"]
+# v1.9.18：速度口径版本。1 = 旧口径（2MB + 含握手计时，已按实测系数校准到 2 的等效值）；
+# 2 = 新口径（5MB + 首字节后计时）。两条口径的数值同量纲，可一起参与中位数聚合。
 
 
 def _ensure_history_header():
@@ -743,6 +745,11 @@ def _ensure_history_header():
             d = {k: r.get(k, "") for k in HISTORY_FIELDS}
             if not d.get("speed_tested"):
                 d["speed_tested"] = ""      # 遗留行无该列
+        # v1.9.18：旧行没有速度口径列 → 标为口径 1。
+        # 数值由 _migrate_speed_v2.py 一次性校准；这里是防御性兜底，
+        # 保证即使没跑迁移脚本也不会列错位。
+        if not d.get("speed_v"):
+            d["speed_v"] = "1"
         fixed.append(d)
     tmp = HISTORY_FILE + ".hdr_tmp"
     with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
@@ -3028,8 +3035,9 @@ class App(tk.Tk):
                         per_node_timeout=int(timeout) + 5,
                         startup_timeout=60,
                         measure_speed=True,
-                        speed_bytes=2_000_000,
-                        speed_timeout=int(timeout) + 10,
+                        # v1.9.18 P2：2MB→5MB 避开慢启动主导区；超时相应放宽
+                        speed_bytes=5_000_000,
+                        speed_timeout=int(timeout) + 15,
                         concurrency=min(10, int(self.conc.get() or 20)),
                         speed_top_n=len(top_items),
                         # v1.9.15 P2：阶段B 只想要速度，延迟在阶段A 已测过。
@@ -3107,6 +3115,8 @@ class App(tk.Tk):
                     # v1.9.15 P0：必须区分「测过但 0」与「没测过」，否则 analyze
                     # 只能把 0 当缺失丢掉 → 统计失真。只有阶段B 真正测过速的节点才写 是。
                     "speed_tested": "是" if r["tag"] in _speed_tested_tags else "否",
+                    # v1.9.18：新口径（5MB + 首字节后计时）
+                    "speed_v": "2",
                     "ok": "是" if r["ok"] else "否",
                 })
             # 累积 节点 -> 原始链接 映射（导出订阅用，键与 analyze 的 key 保持一致）
