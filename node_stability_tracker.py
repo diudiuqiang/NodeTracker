@@ -60,8 +60,22 @@ except Exception:
 # 内核探测模块（sing-box Clash API，准确测所有协议延迟+真实下载速度）
 import singbox_probe as sb
 
-__version__ = "1.9.21"
+__version__ = "1.9.22"
 
+# v1.9.22 订阅主链逻辑修复（2026-12-19，豆包复核意见 + 本机 14 天真实历史实跑验证）：
+#  · P0-1 阶段A 强制纳入上轮已下发端点（repeat=1 独立批），不再因 sample_n 抽样漏测
+#  · P0-2 worker 表格聚合透传 own_keys，与订阅共用同一批故障轮判定数据；聚合并复用
+#  · P0-3 删除兜底最后一档 (0,0,False)，不足只提示不凑数；min_speed 并入门槛
+#  · P1-4 分组重写：核心=样本/覆盖/近期可用/最近成功/相对抖动；淘汰改近期口径；
+#         覆盖率改展示项，评分不再奖励抽样频率
+#  · P1-5 记 last_ts/age_h，进入订阅须 48h 内被探测过；可用率只算最近 72h 样本
+#  · P1-6 阶段B 留 25% 配额给延迟合格但从未测速的节点 + 测速总预算 5 分钟；
+#         测速结果显式标记 speed_tested，预算截断的不冒充已测速
+#  · P1-7 输入去重改用 outbound 身份哈希，同机不同凭据/协议/传输不再被合并
+#  · P2  历史按月归档保留 21 天主文件；own_keys 规范化并支持 host:port/节点名；
+#         无自有探针时跳过故障轮剔除；tag2src 死代码清理；dead_subs 加锁；
+#         token 为空拒绝；do_HEAD；profile-update-interval 注释纠正
+#
 # v1.9.21 审计修复（2026-12-19）：
 #  · 配置/映射/锁 全部改为「加锁 + 写临时文件 + os.replace」原子落盘（原 json.dump 直写）
 #  · _worker 不再跨线程读 Tk（快照传入 + 落盘 after 回主线程）
@@ -177,6 +191,20 @@ DEFAULT_PICK_N = 5
 # 不设窗口时，陈年样本（源早就死了但历史里还有 2 次成功）avail% 永远是 100%，
 # 会一直霸榜把新节点压死 → 订阅看起来"永远不变"。
 HISTORY_WINDOW_DAYS = 14
+# v1.9.22：主历史文件保留天数（早于该天数的行归档到 node_history_archive_YYYY-MM.csv）
+HISTORY_KEEP_DAYS = 21
+# v1.9.22：节点最近一次被探测距今超过该小时数 → 视为过期，不进订阅
+REQUIRE_FRESH_HOURS = 48.0
+# v1.9.22：可用率只统计最近 72h 内的样本（不足按窗口内实际样本算，空则视作未知=0）
+RECENT_HOURS = 72.0
+# v1.9.22：核心(稳)抖动门槛 = max(绝对毫秒, 中位延迟×比例)。
+# 旧版固定 jit<50ms 对公共节点不可达（本机实跑 789 个健康节点中位 jit 388ms，仅 1 个<50）
+CORE_JITTER_ABS_MS = 100.0
+CORE_JITTER_REL = 0.75
+# v1.9.22：阶段B 预留配额（占 SPEED_PICK_MAX 的 25%）给「延迟合格但从未测速」节点
+SPEED_UNTESTED_QUOTA = max(1, SPEED_PICK_MAX // 4)
+# v1.9.22：阶段B 测速总时间预算（秒），超时后剩余候选不再测速（不标 speed_tested）
+SPEED_TOTAL_BUDGET_S = 300.0
 # v1.7 gh 代理备份链：主代理探活失败时按顺序自动切换
 PROXY_BACKUPS = ["https://gh-proxy.com/", "https://ghfast.top/", "https://ghproxy.net/"]
 # v1.8 本机拉源代理候选（sing-box 客户端 10809=SOCKS5；v2rayN 常见 10808=SOCKS/10809=HTTP）
@@ -303,6 +331,66 @@ def _classify_fetch(status):
     if status is None or status >= 400:
         return "transient"
     return "ok"
+
+
+# ============================================================ v1.9.22 解析/匹配辅助
+def _parse_ts_safe(s):
+    """解析历史 ts（%Y-%m-%d %H:%M:%S），失败返回 None"""
+    try:
+        return datetime.datetime.strptime(str(s or "").strip(), "%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return None
+
+
+def _norm_own_keys(own_keys):
+    """规范化自有节点关键词列表（去空、strip、小写；兼容逗号分隔字符串/列表）"""
+    if isinstance(own_keys, str):
+        raw = own_keys.split(",")
+    else:
+        raw = []
+        for item in (own_keys or []):
+            raw.extend(str(item or "").split(","))
+    out = []
+    for p in raw:
+        s = str(p or "").strip().lower()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def _own_match(host, port, node, own_keys):
+    """自有节点判定（v1.9.22 统一口径，drop_bad_rounds 与 worker 共用）：
+      · 含冒号的关键词 → 按 host:port 精确匹配（IPv6 用 rsplit 兼容）
+      · 其余关键词 → host 或节点备注名的不区分大小写子串匹配（保留旧关键词语义）
+    """
+    host_l = str(host or "").strip().strip("[]").lower()
+    port_s = str(port or "").strip()
+    node_l = str(node or "").strip().lower()
+    for k in _norm_own_keys(own_keys):
+        if ":" in k:
+            kh, kp = k.rsplit(":", 1)
+            if kh.strip("[]") == host_l and kp == port_s:
+                return True
+            continue
+        if k in host_l or (node_l and k in node_l):
+            return True
+    return False
+
+
+def _item_identity(it):
+    """v1.9.22 节点身份键：不包含 tag（备注），把整个 outbound 规范化后取 SHA1。
+    同机多 UUID / 多协议 / 不同传输参数会得到不同身份，不再被 (server,port) 误合并；
+    仅备注不同的同一节点仍会合并。"""
+    try:
+        ob = (it or {}).get("outbound") or {}
+        slim = {k: v for k, v in ob.items() if k != "tag"}
+        raw = json.dumps(slim, ensure_ascii=False, sort_keys=True,
+                         separators=(",", ":"), default=str)
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+    except Exception:
+        ob = (it or {}).get("outbound") or {}
+        return f"{ob.get('type')}|{ob.get('server')}|{ob.get('server_port')}|{ob.get('uuid', '')}"
+
 
 # ⚠️ 数据文件必须落在 exe/脚本自身所在目录，不能依赖 CWD
 # （否则从其它目录启动、或 CWD 不可写时，历史与配置会静默写失败）
@@ -846,6 +934,63 @@ def _ensure_history_header():
     os.replace(tmp, HISTORY_FILE)
 
 
+# v1.9.22 历史保留：主文件只留最近 HISTORY_KEEP_DAYS 天，更早按月归档
+_HIST_LAST_TRIM_DAY = ""
+
+
+def _archive_old_history(keep_days=None):
+    """把主历史文件中早于 keep_days 的行搬到 node_history_archive_YYYY-MM.csv。
+    返回搬走的行数（0=无需处理/失败）。写入主文件仍走临时文件 + os.replace。"""
+    keep_days = HISTORY_KEEP_DAYS if keep_days is None else keep_days
+    if not os.path.exists(HISTORY_FILE):
+        return 0
+    _cut_dt = datetime.datetime.now() - datetime.timedelta(days=keep_days)
+    with open(HISTORY_FILE, "r", encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.DictReader(f))
+    keep, old = [], {}
+    for r in rows:
+        t = _parse_ts_safe(r.get("ts"))
+        if t is not None and t < _cut_dt:
+            old.setdefault(t.strftime("%Y-%m"), []).append(r)
+        else:
+            keep.append(r)
+    if not old:
+        return 0
+    _dir = os.path.dirname(os.path.abspath(HISTORY_FILE)) or "."
+    for month, mrows in sorted(old.items()):
+        arc = os.path.join(_dir, f"node_history_archive_{month}.csv")
+        is_new = (not os.path.exists(arc)) or os.path.getsize(arc) == 0
+        with open(arc, "a", encoding="utf-8-sig", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=HISTORY_FIELDS)
+            if is_new:
+                w.writeheader()
+            for r in mrows:
+                w.writerow({k: r.get(k, "") for k in HISTORY_FIELDS})
+    tmp = HISTORY_FILE + ".trim_tmp"
+    with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=HISTORY_FIELDS)
+        w.writeheader()
+        for r in keep:
+            w.writerow({k: r.get(k, "") for k in HISTORY_FIELDS})
+    os.replace(tmp, HISTORY_FILE)
+    return sum(len(v) for v in old.values())
+
+
+def _maybe_archive_history(force=False):
+    """每个进程每天最多触发一次归档；文件 <500KB 时跳过（避免频繁读全量）。"""
+    global _HIST_LAST_TRIM_DAY
+    today = datetime.date.today().isoformat()
+    if not force and _HIST_LAST_TRIM_DAY == today:
+        return 0
+    _HIST_LAST_TRIM_DAY = today
+    try:
+        if os.path.getsize(HISTORY_FILE) < 500_000:
+            return 0
+        return _archive_old_history()
+    except Exception:
+        return 0
+
+
 def append_history(records):
     new = not os.path.exists(HISTORY_FILE)
     if not new:
@@ -856,6 +1001,8 @@ def append_history(records):
             w.writeheader()
         for r in records:
             w.writerow(r)
+    # v1.9.22：每天最多一次归档裁剪，主文件不再无限膨胀
+    _maybe_archive_history()
 
 
 # 故障轮判定：整轮成功率低于该比例 → 认定是「内核没起来/端口冲突」，数据全部作废
@@ -878,6 +1025,10 @@ def drop_bad_rounds(rows, own_keys=None):
     v1.8 own_keys：判定探针优先用同轮自有节点。免费订阅源正常存活率就只有
     2~3%（实测 314 抽 7），用总量 5% 线会把正常轮当故障轮剔光 → 数据冻结。
     自有节点是可控的，它们不通用意昧着内核/代理真出问题。
+
+    v1.9.22：没有自有探针（未配置 own_keys / 本轮未命中）时不再退回全局 5% 线，
+    直接跳过该轮判定（只保留实时 worker 的极端保护）。同时用 _own_match 统一
+    规范化匹配，支持 host:port 精确与节点名关键词。
     """
     by_ts = {}
     for r in rows:
@@ -888,12 +1039,14 @@ def drop_bad_rounds(rows, own_keys=None):
             good.add(ts)
             continue
         probe = [r for r in g if own_keys
-                 and any(k in str(r.get("host", "")) for k in own_keys)]
-        pool = probe if probe else g
-        ok = sum(1 for r in pool
+                 and _own_match(r.get("host"), r.get("port"), r.get("node"), own_keys)]
+        if not probe:
+            # 没有可靠探针就不判定，避免把正常轮当故障轮整轮剔光
+            good.add(ts)
+            continue
+        ok = sum(1 for r in probe
                  if str(r.get("ok", "")).strip() in ("1", "true", "yes", "是"))
-        threshold = OWN_PROBE_BAD_RATE if probe else BAD_ROUND_RATE
-        if ok / len(pool) < threshold:
+        if ok / len(probe) < OWN_PROBE_BAD_RATE:
             dropped.append((ts, len(g), ok))
         else:
             good.add(ts)
@@ -909,24 +1062,29 @@ def analyze(rows, delay_cap=2000.0, own_keys=None):
     """
     按节点聚合历史 → 指标 + 评分 + 分组
 
-    评分口径 v1.9.16（可用率30 + 中位延迟20 + 抖动10 + 最差延迟5 + 覆盖率5 + 速度30）：
+    评分口径 v1.9.22（可用率30 + 中位延迟20 + 抖动10 + 最差延迟5 + 样本深度5 + 速度30）：
       · 速度用「有效吞吐」= 全部测速样本均值（失败计 0），1MB/s 满分
-      · 未测速给 10 分（低于多数实测值，高于实测失败的 0 分）
+      · 未测速给 10/7/4 分（随样本量递减，低于多数实测值，高于实测失败的 0 分）
     · 延迟用**中位数**而非平均值：单次偶发抖动不会把好节点拖下水
-    · 可用率只算**最近 RECENT_N 次**：老掉的数据不代表现在
+    · 可用率只算最近 RECENT_HOURS 内的最近 RECENT_N 次：过期样本视作未知
     · 最差延迟惩罚：偶尔抽风的节点要扣分
+    · v1.9.22 分组重写：核心不再要求抽样覆盖率≥60%（大池抽样下公共节点不可达），
+      改为 累计成功≥5 + 样本≥5 + 出现轮次≥3 + 近期可用率≥80% + 最近一次成功 +
+      48h 内探测过 + 相对抖动达标；淘汰改为「样本≥3 且近期可用率<40%」，
+      不再用累计失败次数（长寿命好节点会被误判淘汰）。
     """
     global _LAST_DROPPED
     rows, _dropped = drop_bad_rounds(rows, own_keys=own_keys)
     _LAST_DROPPED = _dropped
 
     # v1.7 时间窗：剔除窗口外的陈年样本，防止"源已死但老样本 avail=100% 霸榜"
-    _cutoff = datetime.datetime.now() - datetime.timedelta(days=HISTORY_WINDOW_DAYS)
+    _now = datetime.datetime.now()
+    _cutoff = _now - datetime.timedelta(days=HISTORY_WINDOW_DAYS)
+    _rec_cut = _now - datetime.timedelta(hours=RECENT_HOURS)
 
     def _in_window(r):
-        try:
-            t = datetime.datetime.strptime(str(r.get("ts") or ""), "%Y-%m-%d %H:%M:%S")
-        except Exception:
+        t = _parse_ts_safe(r.get("ts"))
+        if t is None:
             return True   # 时间戳解析失败的保守保留，不当脏数据删
         return t >= _cutoff
 
@@ -945,11 +1103,15 @@ def analyze(rows, delay_cap=2000.0, own_keys=None):
         d = g.setdefault(key, {"node": name, "proto": r.get("proto", ""),
                                "host": r.get("host", ""), "port": r.get("port", ""),
                                "rounds": set(), "delays": [], "speeds": [],
-                               "recent": [],        # 最近 N 次的成败（可用率按这个算）
+                               "recent": [],        # [(ts, 1/0)] 按追加顺序的成败
+                               "last_ts": "",       # v1.9.22 最近一次被探测的时间戳
                                "ok": 0, "n": 0, "slots": set(),
                                "speed_n": 0,        # v1.9.15: 参与测速的样本数（含失败）
                                "speed_ok": 0})      # v1.9.15: 其中测出非零速度的样本数
         d["n"] += 1
+        _ts = str(r.get("ts") or "")
+        if _ts and _ts > d["last_ts"]:
+            d["last_ts"] = _ts
         if r.get("round"):
             d["rounds"].add(r["round"])
         if r.get("slot"):
@@ -957,7 +1119,7 @@ def analyze(rows, delay_cap=2000.0, own_keys=None):
         good = str(r.get("ok", "")).strip() in ("1", "true", "yes", "是")
         if good:
             d["ok"] += 1
-        d["recent"].append(1 if good else 0)
+        d["recent"].append((_ts, 1 if good else 0))
         try:
             dl = float(r.get("delay_ms") or 0)
             if dl > 0:
@@ -989,9 +1151,17 @@ def analyze(rows, delay_cap=2000.0, own_keys=None):
     out = []
     for key, d in g.items():
         n = d["n"] or 1
-        # 可用率只看最近 RECENT_N 次：老掉的数据不代表现在的状态
-        recent = d["recent"][-RECENT_N:]
-        avail = sum(recent) / len(recent) * 100.0
+        # v1.9.22：可用率只取最近 72h 内的最近 RECENT_N 次；窗口内无样本 → 未知（0/False）
+        _rec = []
+        for _ts, _okv in d["recent"]:
+            _t = _parse_ts_safe(_ts)
+            if _t is None or _t >= _rec_cut:
+                _rec.append(_okv)
+        recent = _rec[-RECENT_N:]
+        avail = (sum(recent) / len(recent) * 100.0) if recent else 0.0
+        _last_ts = d.get("last_ts") or ""
+        _tlast = _parse_ts_safe(_last_ts)
+        _age_h = max(0.0, (_now - _tlast).total_seconds() / 3600.0) if _tlast is not None else None
         dl = d["delays"]
         med_d = statistics.median(dl) if dl else 0.0          # 中位数，抗单次异常
         worst_d = max(dl) if dl else 0.0                       # 最差延迟，抽风要扣分
@@ -1006,20 +1176,19 @@ def analyze(rows, delay_cap=2000.0, own_keys=None):
         appear = len(d["rounds"]) or 1
         coverage = appear / total_rounds * 100.0
 
-        # v1.9.17 P0：最近一次探测成败（订阅硬门槛用）。
-        # d["recent"] 是按 CSV 行顺序 append 的，末位即最新一次。
-        # 只有 1 个样本时 last_ok 与 avail 等价；样本多了才有区分度 ——
-        # [1,0,0,0] 这种「曇花一现」的节点 avail=25% 已被 MIN_AVAIL_FOR_PICK 挡住，
-        # last_ok 再补一刀：哪怕 avail 勉强过线，只要最近一次是失败就不进订阅。
-        _last_ok = bool(d["recent"][-1]) if d["recent"] else False
+        # v1.9.17 P0：最近一次探测成败（v1.9.22：以 72h 内样本窗口为准，过期=未知/False）
+        _last_ok = bool(recent[-1]) if recent else False
 
-        # 分组：核心组 = 覆盖率高 + 可用率高 + 抖动小
-        if coverage >= 60.0 and avail >= 80.0 and jit < 50.0:
+        # 分组 v1.9.22（真实数据校准：旧版核心 0/1780、淘汰误伤健康节点）
+        _fresh = (_age_h is not None and _age_h <= REQUIRE_FRESH_HOURS)
+        _jit_cap = max(CORE_JITTER_ABS_MS, med_d * CORE_JITTER_REL)
+        if (d["ok"] >= 5 and n >= 5 and appear >= 3 and avail >= 80.0
+                and _last_ok and _fresh and jit <= _jit_cap):
             group = "核心(稳)"
         # 门槛 800ms：免费/自建节点实测普遍 300~1800ms，原来 300ms 的门槛一个都进不来
         elif appear <= 2 and d["ok"] >= 2 and (med_d == 0 or med_d < 800):
             group = "新秀(动态)"
-        elif d["n"] - d["ok"] >= 3:
+        elif n >= 3 and avail < 40.0:
             group = "淘汰"
         else:
             group = "观察"
@@ -1037,7 +1206,9 @@ def analyze(rows, delay_cap=2000.0, own_keys=None):
             #    反而白拿延迟分，排名压过真正能用的好节点
             s_delay = s_worst = 0.0
         s_jit = max(0.0, 100.0 - min(jit, 200.0) / 2.0) * 0.10
-        s_cov = coverage * 0.05
+        # v1.9.22：不再按抽样覆盖率给分（404 每轮抽 300 的大池里，覆盖率衡量的是
+        # 抽样策略而不是节点质量）；改为「观测深度」：样本≥5 即拿满 5 分。
+        s_cov = min(n, 5) / 5.0 * 5.0
         base = s_avail + s_delay + s_jit + s_worst + s_cov     # 满分 70
         if sp:
             # ⚠️ 旧版公式 min(avg_s/1024, 100)*weight 有数量级错误：avg_s 是 KB/s，
@@ -1079,6 +1250,9 @@ def analyze(rows, delay_cap=2000.0, own_keys=None):
                     "speed_rate%": round(speed_rate, 1),
                     "speed_n": d.get("speed_n", 0),
                     "last_ok": _last_ok,               # v1.9.17 P0：最近一次是否成功
+                    "last_ts": _last_ts,               # v1.9.22：最近一次被探测时间
+                    "age_h": round(_age_h, 1) if _age_h is not None else None,
+                    "coverage%": round(coverage, 1),
                     "slots": ",".join(sorted(d["slots"])) or "-",
                     "group": group, "score": score})
     out.sort(key=lambda x: -x["score"])
@@ -1134,25 +1308,34 @@ class SubHandler(http.server.BaseHTTPRequestHandler):
     """/sub = base64 订阅 · /links = 明文链接"""
 
     def do_GET(self):
+        self._serve(False)
+
+    def do_HEAD(self):
+        # v1.9.22：部分客户端/探活工具先发 HEAD，旧版 501
+        self._serve(True)
+
+    def _serve(self, head_only):
         # v1.9.21 审计 M3：/sub 与 /links 都含节点凭据（UUID/密码，base64 不是加密），
         # 服务监听 0.0.0.0 时同局域网任何人可拉取 → 两个端点统一要求 ?token=
+        # v1.9.22：token 为空（配置损坏）也拒绝，不再放行
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         app = getattr(self.server, "app", None)
         if app is None:
             self.send_error(503)
             return
-        _want = getattr(app, "sub_token", "") or ""
+        _want = str(getattr(app, "sub_token", "") or "").strip()
         _got = (urllib.parse.parse_qs(parsed.query).get("token", [""])[0] or "").strip()
-        if _want and not hmac.compare_digest(_got, _want):
-            body = ("403 forbidden: missing or invalid token\n"
+        if (not _want) or (not hmac.compare_digest(_got, _want)):
+            body = ("403 forbidden: access token not configured or invalid\n"
                     "请在本机 NodeTracker「④ 订阅服务」页点击「复制订阅 URL」，"
                     "使用带 token 的完整地址。\n").encode("utf-8")
             self.send_response(403)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            if not head_only:
+                self.wfile.write(body)
             return
         if path in ("/", "/sub", "/sub/", "/sub.txt", "/index.txt"):
             if app._served_links:
@@ -1170,13 +1353,14 @@ class SubHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        # profile-update-interval: 单位秒，提示客户端 3 小时后自动更新
+        # v1.9.22 注释纠正：该响应头单位是「小时」（Clash/v2rayN 约定），3 = 3 小时
         self.send_header("profile-update-interval", "3")
         # 空值可能让部分客户端解析失败，给一个合法占位
         self.send_header("subscription-userinfo",
                          "upload=0; download=0; total=0; expire=0")
         self.end_headers()
-        self.wfile.write(body)
+        if not head_only:
+            self.wfile.write(body)
 
     def log_message(self, fmt, *args):
         pass  # 静默日志
@@ -1458,6 +1642,8 @@ class App(tk.Tk):
         self._timer = None
         self._round = 0
         self._fallback_n = 0        # 本轮订阅里兜底补进来的节点数
+        self._shortfall_n = 0       # v1.9.22：未达目标条数时缺多少（不足不凑数）
+        self._shortfall_target = 0  # v1.9.22：本轮目标条数
         self.dead_subs = {}         # v1.9.4 失效订阅源记录 {url: {ts,fails,reason}}
 
         # 轮次从历史续接：否则每次重启软件 round 都归 1，
@@ -1474,7 +1660,7 @@ class App(tk.Tk):
         self._server_thread = None
         self._served_b64 = ""        # 订阅服务当前提供的内容
         self._served_links = []
-        # v1.9.17 P2：上一轮订阅实际下发的端点（阶段B 测速候选要用）
+        # v1.9.17 P2：上一轮订阅实际下发的端点（v1.9.22：阶段A 强制复测 + 阶段B 优先测速）
         self._served_eps = []
         # v1.9.17 P0：门槛放宽记录（UI 提示用）
         self._gate_relaxed = ""
@@ -2286,99 +2472,107 @@ class App(tk.Tk):
         self.status_msg("已重置失效源屏蔽，下一轮将重试全部源。")
 
     # ---------------------------------------------- 最终组构建（导出+订阅服务共用）
-    def _build_final_links(self, ui=None):
+    def _build_final_links(self, ui=None, agg=None):
         """
         最终组（核心∪新秀）→ 过滤 → 原始链接列表；无数据返回空列表
 
-        ⚠️ 兜底机制：只跑了一两轮、或节点普遍不稳时，「核心/新秀」可能一个都没有，
-        订阅就会变成空的 → 客户端（v2rayN）更新订阅直接报错。
-        所以稳定组不足时，用「实测成功过、按评分排序」的节点补齐到 MIN_FALLBACK 个，
-        保证订阅永远有内容可用。
-
-        v1.9.17 P0（订阅审计实证）：
-          · 质量门槛：样本数 ≥ MIN_SAMPLES_FOR_PICK、可用率 ≥ MIN_AVAIL_FOR_PICK、
-            最近一次必须成功。旧版兜底只要求 avail%>0，导致 3~4 样本、25% 可用率
-            的「曇花一现」节点凭漂亮的中位延迟挤进 Top-10，实测全部连不上。
-          · 端点去重：同 host:port 只出一条（旧版 uptimerobot.com:443 占了两条）。
-          · 门槛放宽链：严格门槛凑不满时逐级放宽（样本→可用率→last_ok），绝不让
-            订阅变空，但放宽会记在 self._gate_relaxed 里供 UI 提示。
-        v1.9.21 审计 M6：ui=主线程采样的 _ui_snapshot() 时可安全在工作线程调用，
-          主线程不再承担「读 4.6MB CSV + 全量聚合」的卡顿。
+        v1.9.17 P0：质量门槛（样本数/可用率/last_ok）+ 门槛放宽链 + 端点去重。
+        v1.9.21 审计 M6：ui=主线程 _ui_snapshot()，可在工作线程安全调用。
+        v1.9.22（豆包复核修复）：
+          · 删除最后一级 (0,0,False)「仅要求成功过」：不再为了凑满条数把死节点塞回订阅；
+            不足目标条数时只提示（_shortfall_n），不凑数。
+          · 新增新鲜度硬门槛：最近一次被探测距今 ≤ REQUIRE_FRESH_HOURS。
+          · min_speed 并入门槛判断（兜底候选同样过滤），若过滤后为空则忽略下限并明示。
+          · 支持外部传入 agg，避免每轮重复 load_history + analyze。
+          · 输出端点去重保留「评分最高」（final 已按 score 降序，故先到即最优）。
         """
         if ui is None:
             ui = self._ui_snapshot()
         self._fallback_n = 0
         self._gate_relaxed = ""
-        rows = load_history()
-        if not rows:
+        self._shortfall_n = 0
+        self._shortfall_target = 0
+        if agg is None:
+            rows = load_history()
+            if not rows:
+                return []
+            _own = _norm_own_keys(ui.get("own_keys"))
+            agg = analyze(rows, own_keys=_own)
+        if not agg:
             return []
-        # v1.8 own_keys 透传给 drop_bad_rounds：自有节点才是故障轮探针
-        _own = [k.strip() for k in (ui.get("own_keys") or "").split(",")
-                if k.strip()]
-        agg = analyze(rows, own_keys=_own)
 
-        # ---- v1.9.17 P0：质量门槛 ----
-        def _passes(r, min_n, min_avail, need_last_ok):
+        # ---- 质量门槛 ----
+        def _passes(r, min_n, min_avail, need_last_ok, min_speed_kbs=0.0):
             if int(r.get("samples") or 0) < min_n:
                 return False
             if float(r.get("avail%") or 0) < min_avail:
                 return False
             if need_last_ok and not r.get("last_ok", False):
                 return False
+            if REQUIRE_FRESH_HOURS > 0:
+                _age = r.get("age_h")
+                if _age is None or float(_age) > REQUIRE_FRESH_HOURS:
+                    return False
+            if min_speed_kbs > 0 and float(r.get("avg_speed_kbs") or 0) < min_speed_kbs:
+                return False
             return True
 
-        # 门槛放宽链：从严到宽，逐级尝试直到凑够 MIN_FALLBACK。
-        # 最后一级（0/0/False）= 旧版行为，只保证订阅不空。
+        # 门槛放宽链（v1.9.22 删除无门槛末档）：最低档也要求 样本≥3、可用率≥40%
         _gates = [
             (MIN_SAMPLES_FOR_PICK, MIN_AVAIL_FOR_PICK, REQUIRE_LAST_OK, ""),
             (MIN_SAMPLES_FOR_PICK, MIN_AVAIL_FOR_PICK, False, "忽略最近一次成败"),
             (3, 40.0, False, "样本≥3、可用率≥40%"),
-            (0, 0.0, False, "仅要求成功过（等同旧版）"),
         ]
-        # v1.9.19：top_n 提前计算——它同时决定兜底要补到几条。
-        # 旧版兜底只补到 MIN_FALLBACK=10，导致用户把 top_n 调到 30 也没用：
-        # final 永远只有 10 条，末尾 top=30 的截断根本够不到。
+        # v1.9.19：top_n 同时决定兜底要补到几条
         try:
             top = int(ui.get("top_n") or 0)
         except Exception:
             top = 0
         _target_n = max(MIN_FALLBACK, top) if top > 0 else MIN_FALLBACK
 
-        final = []
-        for _min_n, _min_av, _need_last, _desc in _gates:
-            final = [r for r in agg
-                     if (r["group"].startswith("核心") or r["group"].startswith("新秀"))
-                     and _passes(r, _min_n, _min_av, _need_last)]
-            # 兜底补齐：稳定组不足时，从「观察/淘汰」里按评分补
-            if len(final) < _target_n:
-                have = {r.get("key") for r in final}
-                cand = [r for r in agg
-                        if r.get("key") not in have
-                        and r["avg_delay_ms"] > 0          # 有真实延迟数据
-                        and _passes(r, _min_n, _min_av, _need_last)]
-                cand.sort(key=lambda r: (-r["score"], r["avg_delay_ms"]))
-                need = _target_n - len(final)
-                final += cand[:need]
-                self._fallback_n = len(cand[:need])
-            if len(final) >= _target_n or _desc == _gates[-1][3]:
-                if _desc:
-                    self._gate_relaxed = _desc
-                break
+        def _select(min_sp):
+            final, fb_n, relaxed = [], 0, ""
+            for _min_n, _min_av, _need_last, _desc in _gates:
+                final = [r for r in agg
+                         if (r["group"].startswith("核心") or r["group"].startswith("新秀"))
+                         and _passes(r, _min_n, _min_av, _need_last, min_sp)]
+                fb_n = 0
+                if len(final) < _target_n:
+                    have = {r.get("key") for r in final}
+                    cand = [r for r in agg
+                            if r.get("key") not in have
+                            and r["avg_delay_ms"] > 0          # 有真实延迟数据
+                            and _passes(r, _min_n, _min_av, _need_last, min_sp)]
+                    cand.sort(key=lambda r: (-r["score"], r["avg_delay_ms"]))
+                    need = _target_n - len(final)
+                    fb_n = len(cand[:need])
+                    final += cand[:need]
+                if len(final) >= _target_n or _desc == _gates[-1][3]:
+                    relaxed = _desc
+                    break
+            return final, fb_n, relaxed
+
         try:
             min_sp = float(ui.get("min_speed") or 0)
         except Exception:
             min_sp = 0.0
-        if min_sp > 0:
-            final = [r for r in final if r["avg_speed_kbs"] >= min_sp]
-        # v1.9.19：top 已在门槛循环前计算（兜底补齐要用），此处不再重复读取。
+        final, fb_n, relaxed = _select(min_sp)
+        if (not final) and min_sp > 0:
+            # v1.9.22：速度下限把订阅过滤空 → 回退到不过滤并明示原因
+            final, fb_n, relaxed = _select(0.0)
+            relaxed = ((relaxed + "；") if relaxed else "") + \
+                      f"速度下限 {min_sp:g}KB/s 无节点达标，已忽略"
+        self._fallback_n = fb_n
+        self._gate_relaxed = relaxed
+        self._shortfall_n = max(0, _target_n - len(final))
+        self._shortfall_target = _target_n
+
         linkmap = self._load_linkmap()
         # v1.7：先按评分顺序解析链接、收满 top 为止（丢一补一）。
-        # ⚠️ 旧版先 final[:top] 截断、再解析链接：前 top 名里没链接的节点被静默
-        # 丢弃、后面候选又不回填 → 订阅经常凑不满 top_n（实测 10 个丢 3 个只剩 7）。
         out = []
-        # v1.9.17 P0：已选端点集合，同 host:port 只出一条（保留先到的 = 评分更高的）
+        # v1.9.17 P0 + v1.9.22：同端点只出一条；final 已按评分降序 → 保留实测最优
         _seen_ep = set()
-        # v1.9.17 P2：记录本轮实际下发的端点，下一轮阶段B 强制给它们测速
+        # v1.9.22：记录本轮实际下发的端点，下一轮阶段A 强制复测 + 阶段B 优先测速
         _served_eps = []
         _excl_vmess = bool(ui.get("exclude_vmess"))
         for r in final:
@@ -2607,6 +2801,10 @@ class App(tk.Tk):
             relaxed = getattr(self, "_gate_relaxed", "")
             if relaxed:
                 extra += f" ⚠️ 质量门槛已放宽：{relaxed}"
+            short = getattr(self, "_shortfall_n", 0)
+            if short > 0:
+                extra += (f" ⚠️ 不足目标 {getattr(self, '_shortfall_target', 0)} 条"
+                          f"（缺 {short} 条，未用低质节点凑数）")
             self.lbl_srv.set(f"● 订阅服务运行中  {self._sub_url('<本机IP>')}"
                              f"   （当前最终组 {n} 个节点{extra}，测速后自动更新）")
         else:
@@ -2842,8 +3040,11 @@ class App(tk.Tk):
             extra = f"（含 {fb} 个兜底节点）" if fb else ""
             relaxed = getattr(self, "_gate_relaxed", "")
             rlx = f" · 门槛已放宽:{relaxed}" if relaxed else ""
+            short = getattr(self, "_shortfall_n", 0)
+            sht = (f" · ⚠️ 不足目标 {getattr(self, '_shortfall_target', 0)} 条（缺 {short}）"
+                   if short > 0 else "")
             self.status_msg(
-                f"⚡ 已保存并立即应用：订阅现 {n} 条{extra} · top_n={self.top_n.get()}{rlx} · 客户端下次更新生效")
+                f"⚡ 已保存并立即应用：订阅现 {n} 条{extra} · top_n={self.top_n.get()}{rlx}{sht} · 客户端下次更新生效")
         except Exception as e:
             try:
                 messagebox.showerror("应用失败", f"保存或刷新订阅失败：\n{e}")
@@ -2980,8 +3181,7 @@ class App(tk.Tk):
         # 1) 收集所有节点 -> sing-box item（去重避免重复测速）
         items = []
         meta = {}            # tag -> 原始备注名
-        seen = set()        # (server, port) 去重
-        tag2src = {}        # tag -> 来源订阅 URL（手动节点留空，用于按源质量统计）
+        seen = set()        # v1.9.22 节点身份哈希去重（不再按 server:port 合并不同凭据/传输）
         ech_skip = 0
         for l in manual_links:
             it = sb.parse_link_to_item(l)
@@ -2990,7 +3190,7 @@ class App(tk.Tk):
             if it.get("needs_ech"):   # v1.9.8: v2rayN 私有 ECH 格式，标准内核 FATAL → 跳过
                 ech_skip += 1
                 continue
-            key = (it["outbound"].get("server"), it["outbound"].get("server_port"))
+            key = _item_identity(it)
             if key in seen:
                 continue
             seen.add(key)
@@ -3066,19 +3266,22 @@ class App(tk.Tk):
                 with ThreadPoolExecutor(max_workers=min(8, len(to_fetch))) as pool:
                     for url, got, err, kind in pool.map(_fetch_one, to_fetch):
                         done_n += 1
-                        # v1.9.4 据实更新失效源记录（主线程更新，线程安全）
-                        if kind == "ok":
-                            self.dead_subs.pop(url, None)
-                        elif kind == "gone":
-                            rec = self.dead_subs.setdefault(url, {"fails": 0})
-                            rec["reason"] = "gone"
-                            rec["fails"] = rec.get("fails", 0) + 1
-                            rec["ts"] = now
-                        else:  # transient
-                            rec = self.dead_subs.setdefault(url, {"fails": 0})
-                            rec["reason"] = "transient"
-                            rec["fails"] = rec.get("fails", 0) + 1
-                            rec["ts"] = now
+                        # v1.9.22：dead_subs 在 worker 线程更新，主线程的 _save_config /
+                        # _refresh_dead_label 读同一 dict → 用 CFG_LOCK 串行保护
+                        # （旧注释写“主线程更新”与事实不符）
+                        with CFG_LOCK:
+                            if kind == "ok":
+                                self.dead_subs.pop(url, None)
+                            elif kind == "gone":
+                                rec = self.dead_subs.setdefault(url, {"fails": 0})
+                                rec["reason"] = "gone"
+                                rec["fails"] = rec.get("fails", 0) + 1
+                                rec["ts"] = now
+                            else:  # transient
+                                rec = self.dead_subs.setdefault(url, {"fails": 0})
+                                rec["reason"] = "transient"
+                                rec["fails"] = rec.get("fails", 0) + 1
+                                rec["ts"] = now
                         if err or kind != "ok":
                             fetch_fail += 1
                         else:
@@ -3087,20 +3290,19 @@ class App(tk.Tk):
                                    f"正在拉取订阅 {done_n}/{len(to_fetch)} "
                                    f"（已跳过 {len(skipped)} 个失效源）…")
                         for it in (got or []):
-                            key = (it["outbound"].get("server"),
-                                   it["outbound"].get("server_port"))
+                            key = _item_identity(it)
                             if key in seen:
                                 continue
                             seen.add(key)
                             items.append(it)
                             meta[it["outbound"]["tag"]] = _remark_of(it["link"])
-                            tag2src[it["outbound"]["tag"]] = url   # 来源 URL（自动剔除用）
             # 落盘失效源记录（持久化，重启后仍生效；不依赖用户手动维护）
             # v1.9.21 审计 M1：落盘回主线程做（_save_config 读 Tk 控件，不可跨线程）
             self.after(0, self._save_config)
             # 拉取结果反馈（原来失败完全静默，用户以为卡住）
-            dead_now = sum(1 for _u, r in self.dead_subs.items()
-                           if _is_active_dead(r, now))
+            with CFG_LOCK:
+                dead_now = sum(1 for _u, r in self.dead_subs.items()
+                               if _is_active_dead(r, now))
             tip = (f"订阅拉取: 成功 {fetch_ok} / 失败 {fetch_fail}"
                    f" / 跳过失效源 {len(skipped)}（累计屏蔽 {dead_now}）")
             self.after(0, self.lbl_progress.set, tip)
@@ -3121,44 +3323,74 @@ class App(tk.Tk):
             new_tag = f"n{idx}"
             it["outbound"]["tag"] = new_tag
             meta[new_tag] = name
-            tag2src[new_tag] = tag2src.pop(old, "")   # 来源映射跟随重命名
             uniq.append(it)
         items = uniq
 
-        # 2b) 分池：自建节点精测(多次取中位数) + 其余节点抽样(避免上万节点把内核拖死)
-        own_keys = [k.strip() for k in (ui.get("own_keys") or "").split(",")
-                    if k.strip()]
+        # 2b) 分池：自建精测(多次取中位数) + 已下发端点强制复测 + 其余抽样
+        #     (避免上万节点把内核拖死)
+        own_keys = _norm_own_keys(ui.get("own_keys"))
 
         def is_own(it):
-            host = str(it["outbound"].get("server", ""))
-            return any(k in host for k in own_keys)
+            ob = it["outbound"]
+            return _own_match(ob.get("server"), ob.get("server_port"),
+                              meta.get(ob.get("tag")), own_keys)
 
         if own_keys:
             own_items = [it for it in items if is_own(it)]
-            other_items = [it for it in items if not is_own(it)]
+            _rest_pool = [it for it in items if not is_own(it)]
         else:
-            own_items, other_items = [], items
+            own_items, _rest_pool = [], items
+        if own_keys and not own_items:
+            self.after(0, self.status_msg,
+                       "⚠️ 自有节点关键词未命中任何节点，请检查「自建节点关键词」配置")
         # v1.9.14：阶段B 测速候选要用，自有节点 tag 集合（高延迟也要测速）
         own_tags = {it["outbound"]["tag"] for it in own_items}
+
+        # v1.9.22 P0-1：上一轮实际下发的端点强制进入阶段A（独立 repeat=1 批次），
+        # 不再被 sample_n 抽样漏掉；旧版只把它们塞进阶段B 测速，但没被阶段A
+        # 抽中的节点根本不在 ok_res 里 → 实际没有复测，avail%/last_ok 一直沿用旧样本。
+        _served_ep_set = set()
+        for _e in (getattr(self, "_served_eps", None) or []):
+            try:
+                _served_ep_set.add((str(_e.get("host") or "").strip().lower(),
+                                    str(_e.get("port") or "").strip()))
+            except Exception:
+                pass
+        served_items, other_items = [], []
+        for it in _rest_pool:
+            _ob = it["outbound"]
+            _ep = (str(_ob.get("server") or "").strip().lower(),
+                   str(_ob.get("server_port") or "").strip())
+            if _ep in _served_ep_set:
+                served_items.append(it)
+            else:
+                other_items.append(it)
 
         try:
             sample_n = int(ui.get("sample_n") or 0)
         except Exception:
             sample_n = 0
+        # v1.9.22 P2：本轮聚合只做一次（抽样权重与阶段B 历史评分共用），
+        # 旧版同一份历史在这里和阶段B 各 load_history+analyze 一次。
+        _pre_agg = [None]
+
+        def _get_pre_agg():
+            if _pre_agg[0] is None:
+                try:
+                    _hrows = load_history()
+                    _pre_agg[0] = analyze(_hrows, own_keys=own_keys) if _hrows else []
+                except Exception:
+                    _pre_agg[0] = []
+            return _pre_agg[0]
+
         if sample_n > 0 and len(other_items) > sample_n:
             # v1.9.5 历史感知抽样：用历史可用率/分组给其余节点加权，把有限探针
             # 预算集中在已证明可用的幸存节点上——避免每轮盲随机把 ~97% 预算
             # 浪费在已知垃圾、且让刚发现的好节点下一轮又被洗掉永远进不了最终组。
             # 无历史时所有权重=1.0 → 退化为纯随机，首轮行为与旧版一致。
             _hist = {}
-            try:
-                _hrows = load_history()
-                if _hrows:
-                    _ownk = list(own_keys)
-                    for _r in analyze(_hrows, own_keys=_ownk):
-                        _hist[(str(_r.get("host")), str(_r.get("port")))] = _r
-            except Exception:
-                _hist = {}
+            for _r in _get_pre_agg():
+                _hist[(str(_r.get("host")), str(_r.get("port")))] = _r
             for _it in other_items:
                 _hk = (str(_it["outbound"].get("server")),
                        str(_it["outbound"].get("server_port")))
@@ -3168,15 +3400,17 @@ class App(tk.Tk):
             other_items.sort(key=lambda _it: _it["_sw"])
             other_items = other_items[:sample_n]
 
-        # 批次：自建每批 200 且每个节点测 3 次；其余节点每批 300 测 1 次
+        # 批次：自建每批 200 精测 3 次；已下发端点独立批测 1 次；其余每批 300 测 1 次
         batches = []
         for i in range(0, len(own_items), 200):
             batches.append((own_items[i:i + 200], OWN_REPEAT))
+        if served_items:
+            batches.append((served_items, 1))
         for i in range(0, len(other_items), 300):
             batches.append((other_items[i:i + 300], 1))
         if not batches:
             batches = [(items, 1)]
-        total_items = len(own_items) + len(other_items)
+        total_items = len(own_items) + len(served_items) + len(other_items)
 
         # v1.9.7 每轮正式探测前，先清理上一轮残留的 sing-box 内核（含「命令行空串」的
         # 漏网僵尸——它会在端口释放竞态里卡住本轮内核启动，导致整轮 delay 全 0）。
@@ -3225,8 +3459,8 @@ class App(tk.Tk):
             # 阶段B：实测下载速度。v1.9.14 起不再只测「延迟最快 20 个」——
             # 那会系统性排除「延迟偏高但吞吐高」的节点（如绕路的 HK 自建），
             # 评分里的速度项对它们永远为 0，再高的权重也救不了。
-            # 新策略：延迟 top12 + 自有节点全部 + 其余按历史评分 top8 补齐，
-            # 总数控制在 30 以内（每批都测会退化成 34批×20个×15s，太慢）。
+            # 新策略：延迟 top12 + 自有节点全部 + 上轮已下发端点 + 未测速配额(25%)
+            # + 历史评分补齐，总数控制在 SPEED_PICK_MAX 内。
             if res and not cancelled:
                 ok_res = [r for r in res if r["ok"]]
                 by_delay = sorted(ok_res, key=lambda r: r["delay_ms"] or 10 ** 9)
@@ -3238,37 +3472,46 @@ class App(tk.Tk):
                         _pick.append(r)
                         _picked_tags.add(r["tag"])
                 # ⚠️ v1.9.17 P2：订阅实际会输出的端点必须优先测速。
-                # 审计实证：订阅 10 条里 6 条速度为 0 —— 因为阶段B 只按「延迟 top12
-                # + 自有 + 历史评分 top8」挑，而最终组是按【过门槛后的评分】挑的，
-                # 两个集合不重合 → 订阅里的节点大量「从未测过速」，速度分只能拿
-                # 未测速的 10 分中性分，等于评分里的速度维度（30 分权重）对它们失效。
-                # 现在把「上一轮订阅实际下发的 host:port」直接塞进测速候选，
-                # 让订阅里的每个节点都有真实吞吐数据。
-                try:
-                    _served_eps = {
-                        (str(lk.get("host") or ""), str(lk.get("port") or ""))
-                        for lk in (getattr(self, "_served_eps", None) or [])
-                    }
-                except Exception:
-                    _served_eps = set()
-                if _served_eps:
+                # v1.9.22：阶段A 已强制复测这些端点，这里再把通过的塞进测速候选。
+                if _served_ep_set:
                     for r in ok_res:
-                        _ep = (str(r.get("host") or ""), str(r.get("port") or ""))
-                        if _ep in _served_eps and r["tag"] not in _picked_tags:
+                        _ep = (str(r.get("host") or "").strip().lower(),
+                               str(r.get("port") or "").strip())
+                        if _ep in _served_ep_set and r["tag"] not in _picked_tags:
                             _pick.append(r)
                             _picked_tags.add(r["tag"])
-                # 其余按历史评分挑高分节点补齐，让稳定节点也有机会展示吞吐
                 if len(_pick) < SPEED_PICK_MAX:
-                    _hrows = load_history()
-                    _hscore = {}
-                    if _hrows:
-                        for _hr in analyze(_hrows, own_keys=own_keys):
-                            _hscore[(_hr.get("host"), _hr.get("port"))] = _hr.get("score", 0)
+                    # v1.9.22 P2：复用本轮聚合（不再重复 load_history+analyze）
+                    _pre_agg_all = _get_pre_agg()
+                    _hscore = {(str(_hr.get("host")), str(_hr.get("port"))):
+                               _hr.get("score", 0) for _hr in _pre_agg_all}
+                    _speed_n_map = {(str(_hr.get("host")), str(_hr.get("port"))):
+                                    int(_hr.get("speed_n") or 0) for _hr in _pre_agg_all}
                     _rest = [r for r in ok_res if r["tag"] not in _picked_tags]
-                    _rest.sort(key=lambda r: -_hscore.get((r.get("host"), r.get("port")), 0))
-                    for r in _rest[:SPEED_PICK_MAX - len(_pick)]:
-                        _pick.append(r)
-                        _picked_tags.add(r["tag"])
+                    # v1.9.22 P1-6：25% 配额给「延迟合格但从未测过速」的节点，
+                    # 按 hash(host:port) 排序后逐轮轮转，打破“测过的永远被选”的马太效应
+                    _untested = [r for r in _rest
+                                 if _speed_n_map.get((str(r.get("host") or ""),
+                                                      str(r.get("port") or "")), 0) == 0]
+                    if _untested:
+                        _untested.sort(key=lambda r: hashlib.sha1(
+                            f"{r.get('host')}:{r.get('port')}".encode("utf-8")).hexdigest())
+                        _quota = min(SPEED_UNTESTED_QUOTA, SPEED_PICK_MAX - len(_pick),
+                                     len(_untested))
+                        if _quota > 0:
+                            _off = (int(rnd) * _quota) % len(_untested)
+                            _rot = _untested[_off:] + _untested[:_off]
+                            for r in _rot[:_quota]:
+                                _pick.append(r)
+                                _picked_tags.add(r["tag"])
+                    # 其余按历史评分挑高分节点补齐，让稳定节点也有机会展示吞吐
+                    if len(_pick) < SPEED_PICK_MAX:
+                        _rest = [r for r in ok_res if r["tag"] not in _picked_tags]
+                        _rest.sort(key=lambda r: -_hscore.get(
+                            (r.get("host"), r.get("port")), 0))
+                        for r in _rest[:SPEED_PICK_MAX - len(_pick)]:
+                            _pick.append(r)
+                            _picked_tags.add(r["tag"])
                 tops = _pick
                 tag2item = {it["outbound"]["tag"]: it for it in items}
                 top_items = [tag2item[r["tag"]] for r in tops
@@ -3287,6 +3530,8 @@ class App(tk.Tk):
                         speed_timeout=int(timeout) + 15,
                         concurrency=min(10, int(ui.get("conc") or 20)),
                         speed_top_n=len(top_items),
+                        # v1.9.22 P1-6：测速总预算，超时剩余候选不再测速
+                        speed_budget=SPEED_TOTAL_BUDGET_S,
                         # v1.9.15 P2：阶段B 只想要速度，延迟在阶段A 已测过。
                         # 旧版会把这 30 个节点重测一遍延迟（纯浪费），且重测时
                         # 抖掉的节点直接拿不到速度数据 → 高延迟自有节点白白丢分。
@@ -3295,7 +3540,10 @@ class App(tk.Tk):
                             0, self._pb_tick, d, len(top_items), "speed"),
                         cancel_cb=lambda: self._cancel_event.is_set(),
                     )
-                    spd = {r["tag"]: r["speed_kbs"] for r in part2}
+                    # v1.9.22：只认真正测过的节点（预算耗尽未测的不冒充已测速）
+                    _tested = {r["tag"] for r in part2 if r.get("speed_tested")}
+                    spd = {r["tag"]: r["speed_kbs"] for r in part2
+                           if r["tag"] in _tested}
                     for r in res:
                         if r["tag"] in spd:
                             r["speed_kbs"] = spd[r["tag"]]
@@ -3331,13 +3579,14 @@ class App(tk.Tk):
                         _bad_desc = (f"自有节点 {len(_own_res)} 个仅 {_ok_n} 个测通"
                                      f"（{_rate*100:.0f}%），内核/代理可能异常")
             elif res and len(res) >= 100:
-                # 无自有节点时回退总量判定（门槛提高到 100 样本，防免费源小样本误判）
+                # v1.9.22 P2：无自有节点探针时不套全局 5% 线（免费源正常存活率本来就只有
+                # 2~3%，5% 会把大量正常轮误判成故障轮、数据被静默丢弃），只在「整轮全灭」
+                # 时判故障 —— 与 drop_bad_rounds 无自有探针时跳过剔除的口径一致。
                 _ok_n = sum(1 for r in res if r.get("ok"))
-                _rate = _ok_n / len(res)
-                if _rate < BAD_ROUND_RATE:
+                if _ok_n == 0:
                     _bad_round = True
-                    _bad_desc = (f"本轮 {len(res)} 个节点仅 {_ok_n} 个测通"
-                                 f"（{_rate*100:.1f}%），低于 {BAD_ROUND_RATE*100:.0f}% 剔除线")
+                    _bad_desc = (f"本轮 {len(res)} 个节点全部测不通"
+                                 f"（无自有探针，按整轮全灭判故障）")
             # v1.9.13：常驻模式经常无人值守，模态弹窗会阻塞 Tk 主线程 →
             # 一律改成非阻塞状态栏提示；内核原文另见 dist/kernel_errors.log
             _note = ""
@@ -3386,12 +3635,15 @@ class App(tk.Tk):
             # 避免污染节点稳定性评分；此前仅弹警告却仍写入，等于把垃圾当有效数据。
             if not _bad_round:
                 append_history(records)
-                agg = analyze(load_history())
+                # v1.9.22 P0-2：own_keys 必须透传给 analyze，否则自有节点探针分组/剔除
+                # 全按空处理；聚合结果同时复用给 _build_final_links，避免同轮二次算。
+                _own = _norm_own_keys(ui.get("own_keys"))
+                agg = analyze(load_history(), own_keys=_own)
                 self.after(0, self._fill, agg, rnd, cancelled)
                 # 订阅服务内容随测速结果自动更新
                 # v1.9.21 审计 M6：最终组聚合在工作线程算，主线程只接收结果回填
                 try:
-                    _links = self._build_final_links(ui)
+                    _links = self._build_final_links(ui, agg=agg)
                     self.after(0, self._apply_served, _links)
                 except Exception:
                     self.after(0, self._update_served)

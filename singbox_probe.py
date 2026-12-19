@@ -1347,7 +1347,7 @@ def run_probe(items, kernel=DEFAULT_KERNEL, api_port=9090, secret="sbprobe",
               per_node_timeout=8, startup_timeout=15,
               measure_speed=False, speed_port=None, concurrency=20, speed_top_n=20,
               speed_url="https://speed.cloudflare.com/__down?bytes=5000000",
-              speed_bytes=5_000_000, speed_timeout=15,
+              speed_bytes=5_000_000, speed_timeout=15, speed_budget=0.0,
               progress_cb=None, cancel_cb=None, repeat=1, skip_delay=False):
     """
     启动 sing-box -> 并发测延迟 -> 对延迟最快的 top-N 实测下载速度 -> 关闭内核
@@ -1355,12 +1355,15 @@ def run_probe(items, kernel=DEFAULT_KERNEL, api_port=9090, secret="sbprobe",
       阶段1  延迟测试：Clash API 并发 urltest（concurrency 路），831 节点 ~2 分钟
       阶段2  速度测试：selector 全局唯一无法并发，仅对延迟最快 speed_top_n 个
              节点串行实测下载，避免整体耗时爆炸
-    返回: ([{"tag","link","proto","delay_ms":int|None,"speed_kbs":float,"ok":bool}], cancelled)
+    返回: ([{"tag","link","proto","delay_ms":int|None,"speed_kbs":float,"ok":bool,
+              "speed_tested":bool}], cancelled)
       progress_cb(done, total, phase): phase="delay"/"speed"，每完成一个节点回调
       cancel_cb(): 返回 True 时中止（取消的节点不出现在结果里，已测的保留）
       skip_delay: v1.9.15 —— 阶段B 纯测速时置 True，跳过延迟重测。旧版无条件执行
         _test_delay，只想要速度的调用方白白重测一遍延迟（30 节点×并发 10 纯浪费），
         且重测时抖掉的节点直接拿不到速度数据。
+      speed_budget: v1.9.22 P1-6 —— 阶段2 总时间预算（秒），<=0 表示不限。预算耗尽
+        即停止测速，未测节点保留 speed_tested=False（不冒充“已测速 0 KB/s”）。
     """
     if not items:
         return [], False
@@ -1370,7 +1373,8 @@ def run_probe(items, kernel=DEFAULT_KERNEL, api_port=9090, secret="sbprobe",
     if not os.path.exists(kernel):
         print(f"[内核] 未找到 sing-box: {kernel}")
         return ([{"tag": it["tag"], "link": it["link"], "proto": it["proto"],
-                 "delay_ms": None, "speed_kbs": 0.0, "ok": False} for it in items], False)
+                 "delay_ms": None, "speed_kbs": 0.0, "ok": False,
+                 "speed_tested": False} for it in items], False)
     err_path = ""   # 提前占位：build_config/mkdtemp 抛异常时 except 也要能安全引用
 
     # ⚠️ tag 必须全局唯一（v1.9.12）：同名 tag 会让 sing-box 报
@@ -1513,7 +1517,8 @@ def run_probe(items, kernel=DEFAULT_KERNEL, api_port=9090, secret="sbprobe",
                                 "proto": it["proto"],
                                 "host": it["outbound"].get("server", ""),
                                 "port": it["outbound"].get("server_port", ""),
-                                "delay_ms": delay, "speed_kbs": 0.0, "ok": ok})
+                                "delay_ms": delay, "speed_kbs": 0.0, "ok": ok,
+                                "speed_tested": False})
                 with done_lock:
                     done_count[0] += 1
                     n = done_count[0]
@@ -1527,14 +1532,21 @@ def run_probe(items, kernel=DEFAULT_KERNEL, api_port=9090, secret="sbprobe",
         # ---------- 阶段2：仅对延迟最快的 top-N 实测下载速度 ----------
         if measure_speed and proxy_url and not cancelled and speed_top_n > 0:
             tops = [r for r in results if r["ok"]][:int(speed_top_n)]
+            _budget = float(speed_budget or 0.0)
+            _sp_t0 = time.time()
             for i, r in enumerate(tops, 1):
                 if cancel_cb and cancel_cb():
                     cancelled = True
+                    break
+                # v1.9.22 P1-6：总时间预算耗尽即停（避免串行测速拖过下一轮定时）；
+                # 未真正调用测速的节点保持 speed_tested=False，不得冒充“已测 0 KB/s”。
+                if _budget > 0 and (time.time() - _sp_t0) >= _budget:
                     break
                 _api_put(base, secret, "/proxies/PROXY", {"name": r["tag"]}, timeout=5)
                 sp = _speed_through_proxy(proxy_url, speed_url,
                                           speed_bytes, speed_timeout)
                 r["speed_kbs"] = round(sp, 1)
+                r["speed_tested"] = True
                 if progress_cb:
                     try:
                         progress_cb(i, len(tops), "speed")
@@ -1573,7 +1585,7 @@ def _fail(it):
     return {"tag": it["outbound"]["tag"], "link": it["link"],
             "proto": it["proto"], "host": it["outbound"].get("server", ""),
             "port": it["outbound"].get("server_port", ""), "delay_ms": None,
-            "speed_kbs": 0.0, "ok": False}
+            "speed_kbs": 0.0, "ok": False, "speed_tested": False}
 
 
 def probe_links(links, kernel=DEFAULT_KERNEL, **kw):
