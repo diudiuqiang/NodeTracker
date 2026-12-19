@@ -612,7 +612,7 @@ def _parse_ss(rest, query, remark, used, link):
             port = int(p)
         except Exception:
             return None
-    if not host or not port:
+    if not host or not port or not method or not password:
         return None
     tag = _clean_tag(remark, used)
     ob = {
@@ -642,18 +642,32 @@ def _parse_ss(rest, query, remark, used, link):
 
 
 def _ss_creds(left):
+    """解析 ss 的 method:password。
+    v1.9.21 审计 L6：旧版 base64 解码失败时把整段当明文，且默认返回
+    ("aes-256-gcm","")——密文被误当明文/凭据为空时静默生成坏节点。
+    现在明文 fallback 必须通过启发式校验（含冒号、method 形如加密套件名、
+    password 非空），否则返回 ("","")，由 _parse_ss 直接丢弃该链接。"""
     raw = _b64decode(left)
     if raw:
-        txt = raw.decode("utf-8", "replace")
+        try:
+            txt = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            txt = raw.decode("utf-8", "replace")
     else:
-        txt = left
+        txt = left or ""
     if ":" in txt:
         m, p = txt.split(":", 1)
-        return m.strip(), p.strip()
-    return "aes-256-gcm", ""
+        m, p = m.strip(), p.strip()
+        if (m and p and len(m) <= 40
+                and re.fullmatch(r"[A-Za-z0-9_\-]+", m)):
+            return m, p
+    return "", ""
 
 
 # ============================================================ 订阅加载
+_SUB_MAX_BYTES = 8 * 1024 * 1024      # v1.9.21 审计 L7：单份订阅上限（防超大响应 OOM）
+
+
 def _decode_subscription_text(text):
     """把订阅文本拆成多条分享链接；支持 base64 / 纯文本 / 混合"""
     text = text.strip()
@@ -875,12 +889,14 @@ def _sb_json_to_links(cfg):
 def _http_get_via_curl(url, proxy="", timeout=30):
     """v1.8：经 curl.exe 子进程拉取（原生支持 socks5h/http 代理）。
     Windows 10 1803+ 自带 C:\\Windows\\System32\\curl.exe。失败返回 None。
-    timeout 默认 30s：经代理拉 3MB 大源（SoliSpirit 等）20s 会超时误杀。"""
+    timeout 默认 30s：经代理拉 3MB 大源（SoliSpirit 等）20s 会超时误杀。
+    v1.9.21 审计 L7：--max-filesize 限制单份订阅体积（防恶意超大响应打爆内存）。"""
     exe = os.path.join(os.environ.get("SYSTEMROOT", r"C:\Windows"),
                        "System32", "curl.exe")
     if not os.path.exists(exe):
         return None
     cmd = [exe, "-sL", "--max-time", str(int(timeout)),
+           "--max-filesize", str(_SUB_MAX_BYTES),
            "-A", "Mozilla/5.0", url]
     if proxy:
         cmd[1:1] = ["-x", proxy]
@@ -888,7 +904,7 @@ def _http_get_via_curl(url, proxy="", timeout=30):
         # CREATE_NO_WINDOW：GUI 程序起 curl.exe 不弹黑窗（并发 8 × 67 源会弹一屏）
         r = subprocess.run(cmd, capture_output=True, timeout=timeout + 10,
                            creationflags=0x08000000 if os.name == "nt" else 0)
-        if r.returncode == 0 and r.stdout:
+        if r.returncode == 0 and r.stdout and len(r.stdout) <= _SUB_MAX_BYTES:
             return r.stdout.decode("utf-8", "replace")
     except Exception:
         pass
@@ -920,7 +936,11 @@ def load_subscription(url_or_text, proxy=""):
                         req = urllib.request.Request(
                             text, headers={"User-Agent": "Mozilla/5.0"})
                         with opener.open(req, timeout=20) as resp:
-                            text = resp.read().decode("utf-8", "replace")
+                            _b = resp.read(_SUB_MAX_BYTES + 1)
+                            if len(_b) > _SUB_MAX_BYTES:
+                                print(f"[订阅] 响应超过 {_SUB_MAX_BYTES} 字节上限，已丢弃 {text}")
+                                return []
+                            text = _b.decode("utf-8", "replace")
                 except Exception as e:
                     print(f"[订阅] 拉取失败 {text}: {e}")
                     return []
@@ -928,7 +948,11 @@ def load_subscription(url_or_text, proxy=""):
             try:
                 req = urllib.request.Request(text, headers={"User-Agent": "Mozilla/5.0"})
                 with urllib.request.urlopen(req, timeout=20) as resp:
-                    text = resp.read().decode("utf-8", "replace")
+                    _b = resp.read(_SUB_MAX_BYTES + 1)
+                    if len(_b) > _SUB_MAX_BYTES:
+                        print(f"[订阅] 响应超过 {_SUB_MAX_BYTES} 字节上限，已丢弃 {text}")
+                        return []
+                    text = _b.decode("utf-8", "replace")
             except Exception as e:
                 print(f"[订阅] 拉取失败 {text}: {e}")
                 return []

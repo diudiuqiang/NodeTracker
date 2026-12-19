@@ -29,6 +29,10 @@ import csv
 import os
 import json
 import base64
+import hashlib
+import hmac
+import secrets
+import shutil
 import time
 import threading
 import datetime
@@ -56,7 +60,15 @@ except Exception:
 # 内核探测模块（sing-box Clash API，准确测所有协议延迟+真实下载速度）
 import singbox_probe as sb
 
-__version__ = "1.9.18"
+__version__ = "1.9.21"
+
+# v1.9.21 审计修复（2026-12-19）：
+#  · 配置/映射/锁 全部改为「加锁 + 写临时文件 + os.replace」原子落盘（原 json.dump 直写）
+#  · _worker 不再跨线程读 Tk（快照传入 + 落盘 after 回主线程）
+#  · 内核下载固定官方 SHA256、限制解压路径与下载大小、校验失败放弃该源
+#  · 订阅服务加 token 鉴权（/sub 与 /links 一视同仁）
+#  · 单实例锁改 O_CREAT|O_EXCL 原子创建 + 死锁自动接管
+#  · 退出清理残留内核、清历史/迁移表头前留 .bak
 
 # v1.9.17 修复（2026-12-06，「订阅不是最优 / 有失效节点」审计实证）：
 #  P0 质量门槛：旧版兜底补齐只要求 avail%>0，3~4 样本、25~33% 可用率的节点
@@ -219,7 +231,13 @@ def _http_fetch_with_status(url, proxy="", timeout=20):
         try:
             fd, tmp = tempfile.mkstemp()
             os.close(fd)
-            cmd = ["curl", "-s", "-L", "--max-time", str(timeout), "-o", tmp,
+            # v1.9.21 审计 L3：与 _http_get_via_curl 一致用完整路径，避免 PATH 被污染时找不到 curl
+            _curl = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                                 "System32", "curl.exe")
+            if not os.path.exists(_curl):
+                _curl = "curl"
+            cmd = [_curl, "-s", "-L", "--max-time", str(timeout),
+                   "--max-filesize", str(SUB_MAX_BYTES), "-o", tmp,
                    "-w", "%{http_code}", url]
             if proxy.lower().startswith(("socks", "socks5")):
                 cmd += ["--socks5-hostname", proxy.split("://", 1)[1]]
@@ -236,8 +254,11 @@ def _http_fetch_with_status(url, proxy="", timeout=20):
             body = None
             if status and 100 <= status < 400:
                 try:
-                    with open(tmp, "r", encoding="utf-8", errors="replace") as f:
-                        body = f.read()
+                    if os.path.getsize(tmp) <= SUB_MAX_BYTES:
+                        with open(tmp, "r", encoding="utf-8", errors="replace") as f:
+                            body = f.read()
+                    else:
+                        status = None      # 超大响应：按失败处理（审计 L7）
                 except Exception:
                     body = None
             try:
@@ -250,7 +271,10 @@ def _http_fetch_with_status(url, proxy="", timeout=20):
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.read().decode("utf-8", "replace")
+            _b = resp.read(SUB_MAX_BYTES + 1)
+            if len(_b) > SUB_MAX_BYTES:
+                return None, None      # 超大响应（审计 L7）
+            return resp.status, _b.decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         return e.code, None
     except Exception:
@@ -287,6 +311,51 @@ BASE_DIR = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
 HISTORY_FILE = os.path.join(BASE_DIR, "node_history.csv")
 CONFIG_FILE = os.path.join(BASE_DIR, "tracker_config.json")
 
+# ============================================================ v1.9.21 原子落盘
+# 审计 N1/M5：旧版所有 json.dump(open(path,"w")) 都是覆盖写——
+#   ① 写一半崩溃/断电 → 文件截断，_load_config 异常被吞 → 配置全丢；
+#   ② worker 线程与主线程无锁并发写同一文件 → 交错损坏 / 旧快照覆盖新值（丢更新）。
+# 现统一：模块级锁序列化 + 同目录临时文件写入 + fsync + os.replace 原子替换。
+CFG_LOCK = threading.RLock()
+SUB_MAX_BYTES = 8 * 1024 * 1024          # v1.9.21 审计 L7：单份订阅/响应体上限
+
+
+def _atomic_write_text(path, text, encoding="utf-8"):
+    """同目录临时文件 → fsync → os.replace，写失败不破坏原文件"""
+    d = os.path.dirname(os.path.abspath(path)) or "."
+    tmp = os.path.join(d, f".{os.path.basename(path)}.tmp.{os.getpid()}.{threading.get_ident()}")
+    try:
+        with open(tmp, "w", encoding=encoding, newline="") as f:
+            f.write(text)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
+        os.replace(tmp, path)
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+
+
+def _atomic_write_json(path, obj, **dump_kw):
+    with CFG_LOCK:
+        _atomic_write_text(path, json.dumps(obj, **dump_kw))
+
+
+def _read_json_file(path, default=None):
+    """带锁读 JSON；损坏/不存在返回 default"""
+    with CFG_LOCK:
+        try:
+            if os.path.exists(path):
+                return json.load(open(path, encoding="utf-8"))
+        except Exception:
+            pass
+    return default
+
 # 常见 GitHub 加速前缀（可手填其它）
 GH_PROXIES = ["", "https://gh-proxy.com/", "https://ghfast.top/", "https://gh-proxy.net/"]
 
@@ -304,7 +373,20 @@ SINGBOX_KERNEL_CANDIDATES = [
 #   · 一键导入 v2rayN 时自动定位其自带内核
 #   · 本机没装 v2rayN → 「📦 一键下载内核」按钮从 GitHub 拉取 sing-box（经加速镜像）
 #   · 也可「📂 指定内核」手动选择 sing-box.exe
-SINGBOX_DOWNLOAD_VERSION = "1.11.12"   # 默认拉取版本（稳定线，兼容本工具生成的配置）
+SINGBOX_DOWNLOAD_VERSION = "1.11.15"   # 默认拉取版本（稳定线，兼容本工具生成的配置）
+# v1.9.21 审计 H1：官方 release 资产 SHA256 白名单（值取自 GitHub 官方 release 资产，
+#   v1.11.15/v1.11.14 与 GitHub API asset.digest 交叉核对一致）。
+#   旧版只校验 zip 大小 >100KB 就解压执行 → 镜像投毒可直接落地恶意 sing-box.exe。
+#   现在：只接受白名单内版本，下载后必须命中对应哈希，否则丢弃该源；
+#   未列出哈希的版本一律不接受（旧版硬写的 1.11.12 上游根本不存在，返回 404）。
+KNOWN_SINGBOX_SHA256 = {
+    "1.11.15": "9acbda81d7a9a93d8d0616990cf8b804523adfcd0215d11a2dd9370746d2be28",
+    "1.11.14": "5c8a8cf4ada7e8e2a7dd4520aeb36bce4cd9fcd697e9a53870c6fd5d40f42dae",
+    "1.11.11": "05eb9118989a38eef1de89ed617c2c421ee83f7f5bf25481c5ef3c9a9147388a",
+    "1.11.10": "5dd21adbebaa0c22b263b02bb05a9a15b0e0e3fc88e15b1354ffdb1594db4862",
+    "1.11.9": "79eaf7e9655452c796269c4dff247d04b2533a00cfe60eccf0f2054ba96b248e",
+}
+SINGBOX_DL_MAX_BYTES = 64 * 1024 * 1024   # 下载上限（官方 zip ≈12MB）
 DOWNLOAD_MIRRORS = [                   # GitHub 加速镜像（国内可直连；按顺序尝试）
     "https://ghfast.top",
     "https://gh-proxy.com",
@@ -470,14 +552,13 @@ def _find_singbox_in_v2rayn(root):
 
 
 def _persist_singbox_kernel(path):
-    """把内核路径写入配置（导入 v2rayN / 一键下载 / 手动指定都会调用）"""
+    """把内核路径写入配置（导入 v2rayN / 一键下载 / 手动指定都会调用）
+    v1.9.21：加锁 + 原子写（曾与 _save_config 并发覆盖，把彼此字段写回旧值）"""
     try:
-        cfg = {}
-        if os.path.exists(CONFIG_FILE):
-            cfg = json.load(open(CONFIG_FILE, encoding="utf-8"))
-        cfg["singbox_kernel"] = path or ""
-        json.dump(cfg, open(CONFIG_FILE, "w", encoding="utf-8"),
-                  ensure_ascii=False, indent=1)
+        with CFG_LOCK:
+            cfg = _read_json_file(CONFIG_FILE, {}) or {}
+            cfg["singbox_kernel"] = path or ""
+            _atomic_write_json(CONFIG_FILE, cfg, ensure_ascii=False, indent=1)
     except Exception:
         pass
 
@@ -756,6 +837,12 @@ def _ensure_history_header():
         w = csv.DictWriter(f, fieldnames=HISTORY_FIELDS)
         w.writeheader()
         w.writerows(fixed)
+    # v1.9.21 审计 N5：迁移重写前先留一份 .bak，字段映射出错时可回滚
+    try:
+        bak = HISTORY_FILE + ".bak_before_hdr"
+        shutil.copy2(HISTORY_FILE, bak)
+    except Exception:
+        pass
     os.replace(tmp, HISTORY_FILE)
 
 
@@ -1047,10 +1134,25 @@ class SubHandler(http.server.BaseHTTPRequestHandler):
     """/sub = base64 订阅 · /links = 明文链接"""
 
     def do_GET(self):
-        path = urllib.parse.urlparse(self.path).path
+        # v1.9.21 审计 M3：/sub 与 /links 都含节点凭据（UUID/密码，base64 不是加密），
+        # 服务监听 0.0.0.0 时同局域网任何人可拉取 → 两个端点统一要求 ?token=
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
         app = getattr(self.server, "app", None)
         if app is None:
             self.send_error(503)
+            return
+        _want = getattr(app, "sub_token", "") or ""
+        _got = (urllib.parse.parse_qs(parsed.query).get("token", [""])[0] or "").strip()
+        if _want and not hmac.compare_digest(_got, _want):
+            body = ("403 forbidden: missing or invalid token\n"
+                    "请在本机 NodeTracker「④ 订阅服务」页点击「复制订阅 URL」，"
+                    "使用带 token 的完整地址。\n").encode("utf-8")
+            self.send_response(403)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
         if path in ("/", "/sub", "/sub/", "/sub.txt", "/index.txt"):
             if app._served_links:
@@ -1376,6 +1478,8 @@ class App(tk.Tk):
         self._served_eps = []
         # v1.9.17 P0：门槛放宽记录（UI 提示用）
         self._gate_relaxed = ""
+        # v1.9.21 订阅服务访问 token（首次随机生成并落盘；/sub 与 /links 均校验）
+        self.sub_token = secrets.token_urlsafe(12)
         # 测速参数（控件在 ② 号页，变量先建好避免跨页引用出错）
         self.conc = tk.StringVar(value="20")
         self.timeout = tk.StringVar(value="5")
@@ -1458,7 +1562,19 @@ class App(tk.Tk):
         self._on_close()
 
     def _on_close(self):
-        self._save_config()
+        # v1.9.21 审计 M2：先通知工作线程/下载收手，退出前清理残留内核进程
+        try:
+            self._cancel_event.set()
+        except Exception:
+            pass
+        try:
+            self._dl_cancelled = True
+        except Exception:
+            pass
+        try:
+            self._save_config()
+        except Exception:
+            pass
         if self._running:
             self._running = False
         if self._timer:
@@ -1467,6 +1583,10 @@ class App(tk.Tk):
             except Exception:
                 pass
         self._stop_server()
+        try:
+            sb.kill_stale_kernels()      # 退出时清的残留 sing-box（旧版只在启动/轮间清）
+        except Exception:
+            pass
         if self._tray:
             self._tray.stop()
         self.destroy()
@@ -1649,25 +1769,38 @@ class App(tk.Tk):
         messagebox.showinfo("内核已指定", f"已锁定内核路径：\n{picked}")
 
     def _download_kernel(self):
-        """一键下载 sing-box 内核（本机未装 v2rayN 时的兜底；经 GitHub 加速镜像）"""
+        """一键下载 sing-box 内核（本机未装 v2rayN 时的兜底；经 GitHub 加速镜像）
+
+        v1.9.21 审计 H1/N3 加固：
+          · 版本只取 KNOWN_SINGBOX_SHA256 白名单（按顺序尝试，默认最新）；
+          · 流式下载，单文件上限 SINGBOX_DL_MAX_BYTES，每 64KB 检查取消标记；
+          · 下载完先算 SHA256，必须与官方值一致才解压，不一致删包继续下一源；
+          · 只解包内 <顶层目录>/sing-box.exe 这一个成员到 kernel/sing-box-<ver>/，
+            不再 os.walk 整个目录（避免命中历史残留/同目录伪装 exe）。
+        """
         import zipfile, urllib.request, threading
         gp = (getattr(self, "gh_proxy", None)
               and self.gh_proxy.get() or "").strip().rstrip("/")
         mirrors = ([gp] if gp else []) + list(DOWNLOAD_MIRRORS)
-        versions = [SINGBOX_DOWNLOAD_VERSION,
-                    "1.11.12", "1.11.11", "1.11.10", "1.11.9", "1.11.8",
-                    "1.11.7", "1.11.6", "1.11.5", "1.11.4", "1.11.3",
-                    "1.11.2", "1.11.1", "1.11.0", "1.10.0", "1.9.3"]
+        versions = [v for v in [
+            SINGBOX_DOWNLOAD_VERSION, "1.11.15", "1.11.14",
+            "1.11.11", "1.11.10", "1.11.9"] if v in KNOWN_SINGBOX_SHA256]
+        versions = list(dict.fromkeys(versions))     # 去重保序
 
         def _work():
             dest = os.path.join(BASE_DIR, "kernel")
             os.makedirs(dest, exist_ok=True)
             last_err = ""
             for ver in versions:
+                want = KNOWN_SINGBOX_SHA256.get(ver, "")
+                if not want:
+                    continue
                 asset = f"sing-box-{ver}-windows-amd64.zip"
                 base = (f"https://github.com/SagerNet/sing-box/releases/"
                         f"download/v{ver}/{asset}")
                 for m in mirrors:
+                    if getattr(self, "_dl_cancelled", False):
+                        return
                     url = (m + "/" + base) if m else base
                     zp = os.path.join(dest, asset)
                     try:
@@ -1676,35 +1809,75 @@ class App(tk.Tk):
                             self.lbl_kernel.config(text=t, foreground="#1a7f37"))
                         req = urllib.request.Request(
                             url, headers={"User-Agent": "NodeTracker"})
-                        with urllib.request.urlopen(req, timeout=20) as r, \
+                        h = hashlib.sha256()
+                        total = 0
+                        with urllib.request.urlopen(req, timeout=30) as r, \
                                 open(zp, "wb") as fo:
-                            fo.write(r.read())
-                        if os.path.getsize(zp) <= 100000:
-                            continue
-                        # 解压并定位 sing-box.exe
+                            while True:
+                                if getattr(self, "_dl_cancelled", False):
+                                    break
+                                chunk = r.read(65536)
+                                if not chunk:
+                                    break
+                                total += len(chunk)
+                                if total > SINGBOX_DL_MAX_BYTES:
+                                    raise ValueError("内核包超过大小上限，已中止")
+                                h.update(chunk)
+                                fo.write(chunk)
+                        if getattr(self, "_dl_cancelled", False):
+                            return
+                        if total <= 100000:
+                            raise ValueError(f"包过小（{total} 字节），疑似错误响应")
+                        got = h.hexdigest()
+                        if got != want:
+                            raise ValueError(
+                                f"SHA256 不匹配（期望 {want[:12]}… 实得 {got[:12]}…），"
+                                "镜像文件可能被篡改，已丢弃")
+                        # 只摘取包内顶层目录下的 sing-box.exe 单个成员，写入独立版本目录
+                        exe_dir = os.path.join(dest, f"sing-box-{ver}")
+                        exe = os.path.join(exe_dir, "sing-box.exe")
+                        prefix = f"sing-box-{ver}-windows-amd64/"
                         with zipfile.ZipFile(zp) as z:
-                            z.extractall(dest)
-                        exe = None
-                        for _rt, _, _fs in os.walk(dest):
-                            if "sing-box.exe" in _fs:
-                                exe = os.path.join(_rt, "sing-box.exe")
-                                break
-                        if not exe:
-                            continue
+                            member = None
+                            for n in z.namelist():
+                                if n.replace("\\", "/") == prefix + "sing-box.exe":
+                                    member = n
+                                    break
+                            if not member:
+                                raise ValueError("压缩包内未找到预期的 sing-box.exe")
+                            os.makedirs(exe_dir, exist_ok=True)
+                            tmp_exe = exe + ".tmp"
+                            with z.open(member) as src, open(tmp_exe, "wb") as dst:
+                                while True:
+                                    b = src.read(1 << 20)
+                                    if not b:
+                                        break
+                                    dst.write(b)
+                            os.replace(tmp_exe, exe)
+                        try:
+                            os.remove(zp)
+                        except Exception:
+                            pass
                         _persist_singbox_kernel(exe)
                         self.after(0, self._refresh_kernel_status)
                         self.after(0, lambda e=exe: messagebox.showinfo(
                             "内核就绪",
-                            f"sing-box 内核已下载并配置：\n{e}\n\n"
+                            f"sing-box 内核已下载（SHA256 校验通过）并配置：\n{e}\n\n"
                             "现在可以点「立即测一轮」了。"))
                         return
                     except Exception as e:
                         last_err = str(e)
+                        try:
+                            if os.path.exists(zp):
+                                os.remove(zp)
+                        except Exception:
+                            pass
             self.after(0, lambda: messagebox.showerror(
                 "下载失败",
-                f"无法下载 sing-box 内核（已尝试多个版本与镜像）。\n最后错误：{last_err}\n\n"
-                "可手动从 https://github.com/SagerNet/sing-box/releases 下载 "
-                "windows-amd64 版，解压后点「📂 指定内核」选择 sing-box.exe。"))
+                "无法下载 sing-box 内核（已尝试多个版本与镜像，且均需通过官方 SHA256 校验）。"
+                f"\n最后错误：{last_err}\n\n"
+                "镜像不可达时，可手动从 https://github.com/SagerNet/sing-box/releases "
+                "下载 windows-amd64 版，解压后点「📂 指定内核」选择 sing-box.exe。"))
 
         self._dl_cancelled = False
         threading.Thread(target=_work, daemon=True).start()
@@ -1981,10 +2154,16 @@ class App(tk.Tk):
         self.lbl_hist.set(f"共 {len(rows)} 条历史记录（显示最近 500 条；可用列=是/否）")
 
     def _clear_hist(self):
-        if not messagebox.askyesno("确认", "确定清空所有历史测速记录？"):
+        if not messagebox.askyesno("确认", "确定清空所有历史测速记录？\n（会先另存一份 .bak 备份）"):
             return
         if os.path.exists(HISTORY_FILE):
-            os.remove(HISTORY_FILE)
+            # v1.9.21 审计 L5：删除前改名留备份，避免误点不可恢复
+            try:
+                bak = HISTORY_FILE + ".bak"
+                os.replace(HISTORY_FILE, bak)
+                self.status_msg(f"历史已清空，旧文件备份为 {os.path.basename(bak)}")
+            except Exception:
+                os.remove(HISTORY_FILE)
         self._refresh_hist()
 
     # ------------------------------------------------------ ④ 订阅服务
@@ -2052,7 +2231,11 @@ class App(tk.Tk):
         bar_save.pack(fill="x", pady=(0, 8))
         ttk.Button(bar_save, text="💾 保存全部设置", style="Big.TButton",
                    command=self._save_all_settings).pack(side="left", padx=(0, 8))
-        ttk.Label(bar_save, text="（把上方所有设置 + ①里的订阅链接 / 自有节点一次性保存落盘）",
+        # v1.9.19：保存并立即应用——改 top_n / 端口 / 过滤条件后无需重启进程，
+        # 落盘 + 重建订阅快照一步到位，客户端下次更新即拿到新内容。
+        ttk.Button(bar_save, text="⚡ 保存并应用（热更新）", style="Big.TButton",
+                   command=self._save_and_apply).pack(side="left", padx=(0, 8))
+        ttk.Label(bar_save, text="（⚡=落盘并立即刷新订阅，无需重启；💾=仅落盘）",
                   style="Big.TLabel", foreground="#666666").pack(side="left")
 
         self.lbl_srv = tk.StringVar(value="订阅服务未开启。")
@@ -2103,7 +2286,7 @@ class App(tk.Tk):
         self.status_msg("已重置失效源屏蔽，下一轮将重试全部源。")
 
     # ---------------------------------------------- 最终组构建（导出+订阅服务共用）
-    def _build_final_links(self):
+    def _build_final_links(self, ui=None):
         """
         最终组（核心∪新秀）→ 过滤 → 原始链接列表；无数据返回空列表
 
@@ -2119,15 +2302,18 @@ class App(tk.Tk):
           · 端点去重：同 host:port 只出一条（旧版 uptimerobot.com:443 占了两条）。
           · 门槛放宽链：严格门槛凑不满时逐级放宽（样本→可用率→last_ok），绝不让
             订阅变空，但放宽会记在 self._gate_relaxed 里供 UI 提示。
+        v1.9.21 审计 M6：ui=主线程采样的 _ui_snapshot() 时可安全在工作线程调用，
+          主线程不再承担「读 4.6MB CSV + 全量聚合」的卡顿。
         """
+        if ui is None:
+            ui = self._ui_snapshot()
         self._fallback_n = 0
         self._gate_relaxed = ""
         rows = load_history()
         if not rows:
             return []
         # v1.8 own_keys 透传给 drop_bad_rounds：自有节点才是故障轮探针
-        _own = [k.strip() for k in (getattr(self, "own_keys", None)
-                                    and self.own_keys.get() or "").split(",")
+        _own = [k.strip() for k in (ui.get("own_keys") or "").split(",")
                 if k.strip()]
         agg = analyze(rows, own_keys=_own)
 
@@ -2149,36 +2335,42 @@ class App(tk.Tk):
             (3, 40.0, False, "样本≥3、可用率≥40%"),
             (0, 0.0, False, "仅要求成功过（等同旧版）"),
         ]
+        # v1.9.19：top_n 提前计算——它同时决定兜底要补到几条。
+        # 旧版兜底只补到 MIN_FALLBACK=10，导致用户把 top_n 调到 30 也没用：
+        # final 永远只有 10 条，末尾 top=30 的截断根本够不到。
+        try:
+            top = int(ui.get("top_n") or 0)
+        except Exception:
+            top = 0
+        _target_n = max(MIN_FALLBACK, top) if top > 0 else MIN_FALLBACK
+
         final = []
         for _min_n, _min_av, _need_last, _desc in _gates:
             final = [r for r in agg
                      if (r["group"].startswith("核心") or r["group"].startswith("新秀"))
                      and _passes(r, _min_n, _min_av, _need_last)]
             # 兜底补齐：稳定组不足时，从「观察/淘汰」里按评分补
-            if len(final) < MIN_FALLBACK:
+            if len(final) < _target_n:
                 have = {r.get("key") for r in final}
                 cand = [r for r in agg
                         if r.get("key") not in have
                         and r["avg_delay_ms"] > 0          # 有真实延迟数据
                         and _passes(r, _min_n, _min_av, _need_last)]
                 cand.sort(key=lambda r: (-r["score"], r["avg_delay_ms"]))
-                need = MIN_FALLBACK - len(final)
+                need = _target_n - len(final)
                 final += cand[:need]
                 self._fallback_n = len(cand[:need])
-            if len(final) >= MIN_FALLBACK or _desc == _gates[-1][3]:
+            if len(final) >= _target_n or _desc == _gates[-1][3]:
                 if _desc:
                     self._gate_relaxed = _desc
                 break
         try:
-            min_sp = float(self.min_speed.get() or 0)
+            min_sp = float(ui.get("min_speed") or 0)
         except Exception:
             min_sp = 0.0
         if min_sp > 0:
             final = [r for r in final if r["avg_speed_kbs"] >= min_sp]
-        try:
-            top = int(self.top_n.get() or 0)
-        except Exception:
-            top = 0
+        # v1.9.19：top 已在门槛循环前计算（兜底补齐要用），此处不再重复读取。
         linkmap = self._load_linkmap()
         # v1.7：先按评分顺序解析链接、收满 top 为止（丢一补一）。
         # ⚠️ 旧版先 final[:top] 截断、再解析链接：前 top 名里没链接的节点被静默
@@ -2188,8 +2380,7 @@ class App(tk.Tk):
         _seen_ep = set()
         # v1.9.17 P2：记录本轮实际下发的端点，下一轮阶段B 强制给它们测速
         _served_eps = []
-        _excl_vmess = bool(getattr(self, "exclude_vmess", None)
-                           and self.exclude_vmess.get())
+        _excl_vmess = bool(ui.get("exclude_vmess"))
         for r in final:
             link = self._resolve_link(linkmap, r)
             if not link:
@@ -2387,13 +2578,24 @@ class App(tk.Tk):
                         json.dumps(_j, ensure_ascii=False).encode("utf-8")).decode("ascii")
         return base + "#" + urllib.parse.quote(new_name, safe="")
 
-    def _update_served(self):
-        """刷新订阅服务当前提供的内容（每轮测速后/启动时调用）"""
-        links = self._build_final_links()
+    def _update_served(self, ui=None):
+        """刷新订阅服务当前提供的内容（每轮测速后/启动时调用）
+        v1.9.21：ui 由主线程 _ui_snapshot() 传入；worker 内调用时请改用
+        _build_final_links(ui) + 主线程 _apply_served(links)。"""
+        links = self._build_final_links(ui)
+        self._apply_served(links)
+
+    def _apply_served(self, links):
+        """v1.9.21：主线程应用已算好的订阅内容（不含 CSV 重读/聚合）"""
         self._served_links = links
         self._served_b64 = base64.b64encode(
             ("\n".join(links)).encode("utf-8")).decode("utf-8")
         self._refresh_srv_label()
+
+    def _sub_url(self, ip):
+        """v1.9.21：带访问 token 的订阅 URL（/sub 与 /links 都校验同一 token）"""
+        return (f"http://{ip}:{self.sub_port.get()}/sub"
+                f"?token={self.sub_token}")
 
     def _refresh_srv_label(self):
         if self._server:
@@ -2405,7 +2607,7 @@ class App(tk.Tk):
             relaxed = getattr(self, "_gate_relaxed", "")
             if relaxed:
                 extra += f" ⚠️ 质量门槛已放宽：{relaxed}"
-            self.lbl_srv.set(f"● 订阅服务运行中  http://<本机IP>:{port}/sub"
+            self.lbl_srv.set(f"● 订阅服务运行中  {self._sub_url('<本机IP>')}"
                              f"   （当前最终组 {n} 个节点{extra}，测速后自动更新）")
         else:
             self.lbl_srv.set("订阅服务未开启。")
@@ -2437,7 +2639,7 @@ class App(tk.Tk):
         self._update_served()
         self._save_config()
         if not silent:
-            self.status_msg(f"订阅服务已开启: http://<本机IP>:{port}/sub")
+            self.status_msg(f"订阅服务已开启: {self._sub_url('<本机IP>')}")
 
     def _stop_server(self):
         if not self._server:
@@ -2471,11 +2673,12 @@ class App(tk.Tk):
         ip = self._pick_lan_ip(ips)
         if ip is None:
             return
-        url = f"http://{ip}:{self.sub_port.get()}/sub"
+        url = self._sub_url(ip)
         self.clipboard_clear()
         self.clipboard_append(url)
         messagebox.showinfo("已复制", f"订阅 URL 已复制到剪贴板:\n\n{url}\n\n"
                              "粘贴到 v2rayN「订阅分组」→ 添加订阅即可。\n"
+                             "⚠️ 该地址含访问 token，等同于节点凭据，勿泄露给他人。\n"
                              "每轮测速后节点自动更新，无需重新导入。")
 
     def _pick_lan_ip(self, ips):
@@ -2543,7 +2746,6 @@ class App(tk.Tk):
                 if hasattr(self, "src_proxy"):
                     self.src_proxy.set(d.get("src_proxy", "socks5h://127.0.0.1:10809"))
                 self.sub_port.set(d.get("sub_port", "18099"))
-                self.top_n.set(d.get("top_n", "0"))
                 self.min_speed.set(d.get("min_speed", "0"))
                 self.auto_sub.set(bool(d.get("auto_sub", False)))
                 self.auto_timer.set(bool(d.get("auto_timer", False)))
@@ -2553,44 +2755,44 @@ class App(tk.Tk):
                 self.own_keys.insert(0, d.get("own_keys", ""))
                 self.sample_n.set(str(d.get("sample_n", 300)))
                 self.top_n.set(str(d.get("top_n", DEFAULT_PICK_N)))
+                _tok = str(d.get("sub_token") or "").strip()
+                if _tok:
+                    self.sub_token = _tok
                 self.dead_subs = d.get("dead_subs", {}) or {}
                 self._refresh_dead_label()
         except Exception:
             pass
 
     def _save_config(self):
-        """保存当前节点与间隔设置"""
+        """保存当前节点与间隔设置（v1.9.21：加锁+原子写，防并发损坏/丢更新）"""
         try:
-            # 保留手动指定的 v2rayN db 路径与内核路径（一键导入/下载/指定时写入）
-            v2db, _sbk = "", ""
-            try:
-                if os.path.exists(CONFIG_FILE):
-                    _c = json.load(open(CONFIG_FILE, encoding="utf-8"))
-                    v2db = _c.get("v2rayn_db", "")
-                    _sbk = _c.get("singbox_kernel", "")
-            except Exception:
-                pass
-            json.dump({
-                "nodes": self.txt_nodes.get("1.0", "end"),
-                "subs": self.txt_subs.get("1.0", "end"),
-                "interval": self.interval.get(),
-                "gh_proxy": self.gh_proxy.get(),
-                "src_proxy": (self.src_proxy.get()
-                              if hasattr(self, "src_proxy") else ""),
-                "sub_port": self.sub_port.get(),
-                "top_n": self.top_n.get(),
-                "min_speed": self.min_speed.get(),
-                "auto_sub": bool(self.auto_sub.get()),
-                "auto_timer": bool(self.auto_timer.get()),
-                "exclude_vmess": bool(getattr(self, "exclude_vmess", None)
-                                      and self.exclude_vmess.get()),
-                "v2rayn_db": v2db,
-                "singbox_kernel": _sbk,
-                "own_keys": self.own_keys.get(),
-                "sample_n": self.sample_n.get(),
-                "dead_subs": getattr(self, "dead_subs", {}),
-            }, open(CONFIG_FILE, "w", encoding="utf-8"),
-                 ensure_ascii=False, indent=1)
+            with CFG_LOCK:
+                # 保留手动指定的 v2rayN db 路径、内核路径、订阅 token
+                _c = _read_json_file(CONFIG_FILE, {}) or {}
+                v2db = _c.get("v2rayn_db", "")
+                _sbk = _c.get("singbox_kernel", "")
+                _tok = _c.get("sub_token", "") or getattr(self, "sub_token", "")
+                _atomic_write_json(CONFIG_FILE, {
+                    "nodes": self.txt_nodes.get("1.0", "end"),
+                    "subs": self.txt_subs.get("1.0", "end"),
+                    "interval": self.interval.get(),
+                    "gh_proxy": self.gh_proxy.get(),
+                    "src_proxy": (self.src_proxy.get()
+                                  if hasattr(self, "src_proxy") else ""),
+                    "sub_port": self.sub_port.get(),
+                    "sub_token": _tok,
+                    "top_n": self.top_n.get(),
+                    "min_speed": self.min_speed.get(),
+                    "auto_sub": bool(self.auto_sub.get()),
+                    "auto_timer": bool(self.auto_timer.get()),
+                    "exclude_vmess": bool(getattr(self, "exclude_vmess", None)
+                                          and self.exclude_vmess.get()),
+                    "v2rayn_db": v2db,
+                    "singbox_kernel": _sbk,
+                    "own_keys": self.own_keys.get(),
+                    "sample_n": self.sample_n.get(),
+                    "dead_subs": getattr(self, "dead_subs", {}),
+                }, ensure_ascii=False, indent=1)
         except Exception:
             pass
 
@@ -2622,21 +2824,42 @@ class App(tk.Tk):
             except Exception:
                 pass
 
+    # ------------------------------------------------------ v1.9.19 保存并应用（热更改）
+    def _save_and_apply(self):
+        """改完 top_n / 端口 / 过滤条件后点此：落盘 + 立即重建订阅快照。
+
+        旧版只有「保存全部设置」（仅落盘），订阅内容 _served_links/_served_b64
+        是进程内快照，只在启动 / 每轮测速后才刷新 → 用户改了 top_n=30 点保存，
+        磁盘配置对了，但 /sub 仍吐旧内容，必须重启进程才生效。
+        本方法落盘后直接调 _update_served()，无需重启，客户端下次更新即拿到新订阅。
+        """
+        try:
+            self._save_config()
+            # 重建订阅快照：内部会重新读 history + 按最新 top_n 过滤
+            self._update_served()
+            n = len(getattr(self, "_served_links", []) or [])
+            fb = getattr(self, "_fallback_n", 0)
+            extra = f"（含 {fb} 个兜底节点）" if fb else ""
+            relaxed = getattr(self, "_gate_relaxed", "")
+            rlx = f" · 门槛已放宽:{relaxed}" if relaxed else ""
+            self.status_msg(
+                f"⚡ 已保存并立即应用：订阅现 {n} 条{extra} · top_n={self.top_n.get()}{rlx} · 客户端下次更新生效")
+        except Exception as e:
+            try:
+                messagebox.showerror("应用失败", f"保存或刷新订阅失败：\n{e}")
+            except Exception:
+                pass
+
     # ------------------------------------------------------ 节点链接映射（用于导出订阅）
     LINKMAP_FILE = os.path.join(BASE_DIR, "tracker_links.json")
 
     def _load_linkmap(self):
-        try:
-            if os.path.exists(self.LINKMAP_FILE):
-                return json.load(open(self.LINKMAP_FILE, encoding="utf-8"))
-        except Exception:
-            pass
-        return {}
+        return _read_json_file(self.LINKMAP_FILE, {}) or {}
 
     def _save_linkmap(self, linkmap):
         try:
-            json.dump(linkmap, open(self.LINKMAP_FILE, "w", encoding="utf-8"),
-                      ensure_ascii=False, indent=1)
+            _atomic_write_json(self.LINKMAP_FILE, linkmap,
+                               ensure_ascii=False, indent=1)
         except Exception:
             pass
 
@@ -2677,6 +2900,31 @@ class App(tk.Tk):
             messagebox.showerror("导出失败", str(e))
 
     # ------------------------------------------------------ 测速一轮
+    def _ui_snapshot(self):
+        """v1.9.21 审计 M1：在主线程采集 worker 要用的 Tk 变量快照。
+        Tkinter 控件/StringVar 只能在创建线程（主线程）访问，worker 只读这份 dict。"""
+        def _g(var, default=""):
+            try:
+                return var.get() if var is not None else default
+            except Exception:
+                return default
+        try:
+            _ex = bool(self.exclude_vmess.get())
+        except Exception:
+            _ex = False
+        return {
+            "own_keys": _g(getattr(self, "own_keys", None), ""),
+            "sample_n": _g(getattr(self, "sample_n", None), ""),
+            "timeout": _g(getattr(self, "timeout", None), ""),
+            "conc": _g(getattr(self, "conc", None), ""),
+            "interval": _g(getattr(self, "interval", None), ""),
+            "src_proxy": _g(getattr(self, "src_proxy", None), ""),
+            "gh_proxy": _g(getattr(self, "gh_proxy", None), ""),
+            "top_n": _g(getattr(self, "top_n", None), ""),
+            "min_speed": _g(getattr(self, "min_speed", None), ""),
+            "exclude_vmess": _ex,
+        }
+
     def _run_round(self, manual=False):
         # ⚠️ 重入保护：上一轮未结束时再点会起第二个 sing-box 抢同一个 API 端口（9090），
         # 两个工作线程互相干扰，结果串台且内核启动必然失败
@@ -2716,11 +2964,16 @@ class App(tk.Tk):
         self._round += 1
         self.status.set(f"第 {self._round} 轮测速中…（手动 {len(manual_links)} / 订阅 {len(sub_urls)}）")
         threading.Thread(target=self._worker,
-                        args=(manual_links, sub_urls, self._round),
+                        args=(manual_links, sub_urls, self._round,
+                              self._ui_snapshot()),
                         daemon=True).start()
 
-    def _worker(self, manual_links, sub_urls, rnd):
-        timeout = float(self.timeout.get() or 5)
+    def _worker(self, manual_links, sub_urls, rnd, ui=None):
+        ui = ui or {}
+        try:
+            timeout = float(ui.get("timeout") or 5)
+        except Exception:
+            timeout = 5.0
         slot = current_slot()
         ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -2754,9 +3007,8 @@ class App(tk.Tk):
             #      只有经代理拉才通；实测 socks5h://127.0.0.1:10809 可拉通 65 个源
             #   2. gh_proxy 镜像前缀（经 src_proxy 探活；src_proxy 为空则直连探活）
             #   3. 直连（基本必死，兜底）
-            src_proxy = (getattr(self, "src_proxy", None)
-                         and self.src_proxy.get() or "").strip()
-            prefix = (self.gh_proxy.get() or "").strip()
+            src_proxy = (ui.get("src_proxy") or "").strip()
+            prefix = (ui.get("gh_proxy") or "").strip()
             if src_proxy:
                 # as_prefix=False：src_proxy 是代理地址，不是 URL 前缀
                 if not _proxy_alive(src_proxy, timeout=8, via=src_proxy,
@@ -2844,10 +3096,8 @@ class App(tk.Tk):
                             meta[it["outbound"]["tag"]] = _remark_of(it["link"])
                             tag2src[it["outbound"]["tag"]] = url   # 来源 URL（自动剔除用）
             # 落盘失效源记录（持久化，重启后仍生效；不依赖用户手动维护）
-            try:
-                self._save_config()
-            except Exception:
-                pass
+            # v1.9.21 审计 M1：落盘回主线程做（_save_config 读 Tk 控件，不可跨线程）
+            self.after(0, self._save_config)
             # 拉取结果反馈（原来失败完全静默，用户以为卡住）
             dead_now = sum(1 for _u, r in self.dead_subs.items()
                            if _is_active_dead(r, now))
@@ -2876,8 +3126,7 @@ class App(tk.Tk):
         items = uniq
 
         # 2b) 分池：自建节点精测(多次取中位数) + 其余节点抽样(避免上万节点把内核拖死)
-        own_keys = [k.strip() for k in (getattr(self, "own_keys", None)
-                                        and self.own_keys.get() or "").split(",")
+        own_keys = [k.strip() for k in (ui.get("own_keys") or "").split(",")
                     if k.strip()]
 
         def is_own(it):
@@ -2893,7 +3142,7 @@ class App(tk.Tk):
         own_tags = {it["outbound"]["tag"] for it in own_items}
 
         try:
-            sample_n = int(self.sample_n.get() or 0)
+            sample_n = int(ui.get("sample_n") or 0)
         except Exception:
             sample_n = 0
         if sample_n > 0 and len(other_items) > sample_n:
@@ -2905,9 +3154,7 @@ class App(tk.Tk):
             try:
                 _hrows = load_history()
                 if _hrows:
-                    _ownk = [k.strip() for k in (getattr(self, "own_keys", None)
-                                                 and self.own_keys.get() or "").split(",")
-                             if k.strip()]
+                    _ownk = list(own_keys)
                     for _r in analyze(_hrows, own_keys=_ownk):
                         _hist[(str(_r.get("host")), str(_r.get("port")))] = _r
             except Exception:
@@ -2963,7 +3210,7 @@ class App(tk.Tk):
                     per_node_timeout=int(timeout) + 5,
                     startup_timeout=60,          # 大配置文件加载慢，20s 不够
                     measure_speed=False,         # 延迟阶段不测速，最后统一精测
-                    concurrency=int(self.conc.get() or 20),
+                    concurrency=int(ui.get("conc") or 20),
                     repeat=rep,                  # 自建节点精测多次取中位数
                     progress_cb=_cb,
                     cancel_cb=lambda: self._cancel_event.is_set(),
@@ -3038,7 +3285,7 @@ class App(tk.Tk):
                         # v1.9.18 P2：2MB→5MB 避开慢启动主导区；超时相应放宽
                         speed_bytes=5_000_000,
                         speed_timeout=int(timeout) + 15,
-                        concurrency=min(10, int(self.conc.get() or 20)),
+                        concurrency=min(10, int(ui.get("conc") or 20)),
                         speed_top_n=len(top_items),
                         # v1.9.15 P2：阶段B 只想要速度，延迟在阶段A 已测过。
                         # 旧版会把这 30 个节点重测一遍延迟（纯浪费），且重测时
@@ -3142,7 +3389,12 @@ class App(tk.Tk):
                 agg = analyze(load_history())
                 self.after(0, self._fill, agg, rnd, cancelled)
                 # 订阅服务内容随测速结果自动更新
-                self.after(0, self._update_served)
+                # v1.9.21 审计 M6：最终组聚合在工作线程算，主线程只接收结果回填
+                try:
+                    _links = self._build_final_links(ui)
+                    self.after(0, self._apply_served, _links)
+                except Exception:
+                    self.after(0, self._update_served)
             else:
                 # v1.9.13 P0：故障轮同样必须收尾，否则 _busy 卡死、定时器不重排
                 self.after(0, self._finish_round_ui, cancelled, _note)
@@ -3321,7 +3573,7 @@ class App(tk.Tk):
         except Exception:
             pass
         if phase == "speed":
-            self.lbl_progress.set(f"下载测速 {done}/{total}（对延迟最快的节点实测 2MB 下载）…")
+            self.lbl_progress.set(f"下载测速 {done}/{total}（对延迟最快的节点实测 5MB 下载）…")
         else:
             self.lbl_progress.set(f"延迟测试 {done}/{total} …")
 
@@ -3400,28 +3652,58 @@ def single_instance_guard():
     """
     只允许一个实例运行。若已有实例在跑（很可能最小化在托盘里），返回它的 PID。
     否则登记自己并返回 None。
+
+    v1.9.21 审计 M4：旧版 exists→读→写(open("w")) 非原子，两实例可同时通过检查双开；
+      且锁文件损坏时 json.load 失败被吞 → pid=0 → 直接覆盖（锁等于失效）。
+    现改为 O_CREAT|O_EXCL 原子创建；已存在则校验占用者：
+      · 活着且是 NodeTracker → 返回其 PID；
+      · 否则视为陈旧锁/损坏锁 → 删除后重试一次原子创建。
     """
     lock = os.path.join(BASE_DIR, ".app.lock")
-    try:
-        if os.path.exists(lock):
-            d = json.load(open(lock, encoding="utf-8"))
-            pid = int(d.get("pid", 0))
-            if pid and pid != os.getpid() and "NodeTracker" in _pid_info(pid):
-                return pid
-    except Exception:
-        pass
-    try:
-        json.dump({"pid": os.getpid(), "ts": datetime.datetime.now().isoformat()},
-                  open(lock, "w", encoding="utf-8"))
-    except Exception:
-        pass
+    payload = json.dumps({"pid": os.getpid(),
+                          "ts": datetime.datetime.now().isoformat()})
+    for _ in range(2):
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_RDWR)
+            try:
+                os.write(fd, payload.encode("utf-8"))
+            finally:
+                os.close(fd)
+            return None
+        except FileExistsError:
+            pid = 0
+            try:
+                d = json.load(open(lock, encoding="utf-8"))
+                pid = int(d.get("pid", 0))
+            except Exception:
+                pid = 0
+            if pid and pid != os.getpid():
+                try:
+                    if "NodeTracker" in _pid_info(pid):
+                        return pid
+                except Exception:
+                    pass
+            # 陈旧锁（占用进程已退出 / 文件损坏）→ 删掉再抢一次
+            try:
+                os.remove(lock)
+            except Exception:
+                pass
+        except Exception:
+            return None
     return None
 
 
 def release_instance_lock():
+    """仅当锁属于本进程时才删除，避免误删后启动的新实例的锁"""
     try:
         p = os.path.join(BASE_DIR, ".app.lock")
         if os.path.exists(p):
+            try:
+                d = json.load(open(p, encoding="utf-8"))
+                if int(d.get("pid", 0)) not in (0, os.getpid()):
+                    return
+            except Exception:
+                pass
             os.remove(p)
     except Exception:
         pass

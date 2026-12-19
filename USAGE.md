@@ -26,7 +26,7 @@
 
 ## 三、订阅服务（给客户端用）
 
-- 默认 `auto_sub=True` 时启动即开放 `http://<本机IP>:18099/sub`。
+- 默认 `auto_sub=True` 时启动即开放 `http://<本机IP>:18099/sub?token=<访问令牌>`（v1.9.21 起必须带 token，界面「复制订阅 URL」会自动附带）。
 - 在 v2rayN / sing-box 客户端里把这个地址当作订阅添加即可，节点列表由 NodeTracker 实时按稳定性给出 Top-N。
 - 输出优先使用 vless 明文 URI（`vless://uuid@host:port?...`），规避部分客户端对旧式 `vmess://base64` 的严格 base64 校验导致的节点丢弃问题。
 - 可在「结果 / 订阅」页开关“订阅排除 vmess”：开启后输出不含 vmess 节点（丢一补一，订阅仍保持 Top-N 数量）。

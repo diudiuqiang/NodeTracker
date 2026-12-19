@@ -28,12 +28,17 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 
+# v1.9.20：onefile → onedir
+#   onefile 每次启动解压到 %TEMP%\_MEIxxxx，长跑进程的 _MEI 目录 mtime 停在启动时刻，
+#   会被 Windows 每天 9:20 的 SilentCleanup 判陈旧删除 → 运行中按需加载 DLL 失败 →
+#   静默退出（这就是"每隔 2-3 天莫名掉线"的根因）。
+#   onedir 把依赖固定释放在 exe 同级的 _internal/，不进 %TEMP%，彻底免疫该清理。
+#   BASE_DIR = dirname(sys.executable) 仍指向 dist/，配置/history/lock 位置零变化。
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
+    exclude_binaries=True,
     name='NodeTracker',
     debug=False,
     bootloader_ignore_signals=False,
@@ -48,4 +53,14 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=True,
+    upx_exclude=[],
+    name='NodeTracker',
 )
